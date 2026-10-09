@@ -1,0 +1,18 @@
+services:
+  converter:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      CONVERTER_DATA_DIR: /app/data
+      CONVERTER_CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+    tmpfs:
+      - /app/data:uid=1000,gid=1000,size=3g
+      - /tmp:size=1g
+    mem_limit: 3g
+    cpus: 2
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

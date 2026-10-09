@@ -1,0 +1,508 @@
+from __future__ import annotations
+
+import html
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tarfile
+import tempfile
+import time
+import warnings
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+import imageio_ffmpeg
+import markdown
+from bs4 import BeautifulSoup
+from docx import Document
+from PIL import Image, ImageOps
+from pypdf import PdfReader
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
+
+from .config import MIB, TIMEOUT
+
+Image.MAX_IMAGE_PIXELS = 40_000_000
+warnings.filterwarnings("error", category=Image.DecompressionBombWarning)
+IMAGE_FORMATS = {
+    "JPEG": "jpg",
+    "PNG": "png",
+    "WEBP": "webp",
+    "GIF": "gif",
+    "BMP": "bmp",
+    "TIFF": "tiff",
+    "ICO": "ico",
+}
+ARCHIVES = {"zip", "tar", "tar.gz", "tar.bz2", "tar.xz"}
+MEDIA_EXT = {"mp4", "mov", "mkv", "avi", "webm", "mp3", "wav", "flac", "aac", "m4a", "ogg"}
+OFFICE = {"doc", "docx", "odt", "rtf", "xls", "xlsx", "ods", "ppt", "pptx", "odp"}
+MAX_EXPANDED = 512 * MIB
+MAX_MEMBERS = 2000
+
+
+class ConversionError(ValueError):
+    pass
+
+
+@dataclass
+class FileInfo:
+    category: str
+    format: str
+    targets: list[str]
+    warnings: list[str]
+
+
+def command(
+    args: list[str], timeout: int = TIMEOUT, allow_failure: bool = False, output_limit: Path | None = None
+) -> subprocess.CompletedProcess:
+    if output_limit is None:
+        try:
+            result = subprocess.run(args, capture_output=True, timeout=timeout, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise ConversionError("处理超时，请缩短文件或减小文件大小") from exc
+    else:
+        with (
+            tempfile.TemporaryFile() as stdout,
+            tempfile.TemporaryFile() as stderr,
+            subprocess.Popen(args, stdout=stdout, stderr=stderr) as process,
+        ):
+            deadline = time.monotonic() + timeout
+            try:
+                while process.poll() is None:
+                    if time.monotonic() > deadline:
+                        raise ConversionError("处理超时，请缩短文件或减小文件大小")
+                    if output_limit.exists() and output_limit.stat().st_size > MAX_EXPANDED:
+                        raise ConversionError("转换结果超过 512 MB 限制")
+                    time.sleep(0.05)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+            stdout.seek(0)
+            stderr.seek(0)
+            result = subprocess.CompletedProcess(
+                args, process.returncode, stdout.read(65536), stderr.read(65536)
+            )
+    if result.returncode and not allow_failure:
+        raise ConversionError("转换引擎无法处理此文件，文件可能损坏或使用了不支持的编码")
+    return result
+
+
+def ffmpeg_path() -> str | None:
+    try:
+        return os.getenv("CONVERTER_FFMPEG") or shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
+    except (RuntimeError, OSError):
+        return None
+
+
+def capabilities() -> dict:
+    ffmpeg = ffmpeg_path()
+    encoders = ""
+    if ffmpeg:
+        try:
+            encoders = command([ffmpeg, "-hide_banner", "-encoders"], timeout=10).stdout.decode(
+                errors="replace"
+            )
+        except (OSError, ConversionError):
+            ffmpeg = None
+    audio = {
+        "mp3": "libmp3lame",
+        "wav": "pcm_s16le",
+        "flac": "flac",
+        "m4a": "aac",
+        "aac": "aac",
+        "ogg": "libvorbis",
+    }
+    video = {"mp4": "libx264", "mov": "libx264", "mkv": "libx264", "webm": "libvpx-vp9"}
+    return {
+        "ffmpeg": ffmpeg,
+        "libreoffice": shutil.which("libreoffice") or shutil.which("soffice"),
+        "audio": [fmt for fmt, codec in audio.items() if re.search(r"\b" + codec + r"\b", encoders)],
+        "video": [
+            fmt
+            for fmt, codec in video.items()
+            if re.search(r"\b" + codec + r"\b", encoders)
+            and re.search(r"\b" + ("libopus" if fmt == "webm" else "aac") + r"\b", encoders)
+        ],
+    }
+
+
+def extension(name: str) -> str:
+    lowered = name.lower()
+    for suffix in ("tar.gz", "tar.bz2", "tar.xz"):
+        if lowered.endswith("." + suffix):
+            return suffix
+    return {"jpeg": "jpg", "tif": "tiff", "tgz": "tar.gz", "htm": "html"}.get(
+        Path(lowered).suffix[1:], Path(lowered).suffix[1:]
+    )
+
+
+def validate_zip(path: Path) -> None:
+    with zipfile.ZipFile(path) as archive:
+        items = archive.infolist()
+        if len(items) > MAX_MEMBERS or sum(item.file_size for item in items) > MAX_EXPANDED:
+            raise ConversionError("压缩包解压后过大或条目过多")
+        for item in items:
+            safe_name(item.filename)
+            if item.flag_bits & 1:
+                raise ConversionError("暂不支持加密压缩包")
+            mode = item.external_attr >> 16
+            if stat.S_ISLNK(mode):
+                raise ConversionError("暂不支持包含符号链接的压缩包")
+
+
+def safe_name(name: str) -> None:
+    normalized = name.replace("\\", "/")
+    p = PurePosixPath(normalized)
+    if not normalized or p.is_absolute() or ".." in p.parts or ":" in normalized or "\x00" in normalized:
+        raise ConversionError("压缩包包含不安全的文件路径")
+
+
+def inspect_file(path: Path, name: str, caps: dict) -> FileInfo:
+    ext = extension(name)
+    with path.open("rb") as stream:
+        head = stream.read(1024)
+    notes: list[str] = []
+    try:
+        with Image.open(path) as picture:
+            fmt = IMAGE_FORMATS.get(picture.format)
+            if not fmt:
+                raise ConversionError("暂不支持此图片格式")
+            animated = getattr(picture, "n_frames", 1) > 1
+            picture.verify()
+        if animated:
+            notes.append("多帧图片转换为其他格式时仅保留首帧。")
+        notes.append("JPG / BMP 不支持透明度，透明区域将填充为白色。")
+        return FileInfo(
+            "image", fmt, [f for f in IMAGE_FORMATS.values() if f != fmt and f != "ico"] + ["pdf"], notes
+        )
+    except (Image.UnidentifiedImageError, OSError):
+        pass
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        raise ConversionError("图片像素过大，最多支持 4000 万像素") from exc
+    if head.startswith(b"%PDF-"):
+        reader = PdfReader(path)
+        if reader.is_encrypted:
+            raise ConversionError("暂不支持加密 PDF")
+        if len(reader.pages) > 1000:
+            raise ConversionError("PDF 最多支持 1000 页")
+        return FileInfo("document", "pdf", ["txt"], ["仅提取 PDF 中的文本，不包含 OCR、图片或原始排版。"])
+    if zipfile.is_zipfile(path):
+        validate_zip(path)
+        with zipfile.ZipFile(path) as z:
+            names = set(z.namelist())
+            office_fmt = (
+                "docx"
+                if "word/document.xml" in names
+                else "xlsx"
+                if "xl/workbook.xml" in names
+                else "pptx"
+                if "ppt/presentation.xml" in names
+                else None
+            )
+            if "mimetype" in names:
+                odf = z.read("mimetype")
+                office_fmt = {
+                    b"application/vnd.oasis.opendocument.text": "odt",
+                    b"application/vnd.oasis.opendocument.spreadsheet": "ods",
+                    b"application/vnd.oasis.opendocument.presentation": "odp",
+                }.get(odf, office_fmt)
+        if office_fmt:
+            return office_info(office_fmt, caps)
+        return FileInfo(
+            "archive", "zip", sorted(ARCHIVES - {"zip"}), ["重新打包全部文件；不支持加密压缩包和符号链接。"]
+        )
+    if head.startswith(b"\xd0\xcf\x11\xe0") and ext in {"doc", "xls", "ppt"}:
+        return office_info(ext, caps)
+    if head.startswith(b"{\\rtf"):
+        return office_info("rtf", caps)
+    try:
+        with tarfile.open(path) as archive:
+            total = 0
+            for index, member in enumerate(archive):
+                safe_name(member.name)
+                total += member.size
+                if index >= MAX_MEMBERS or total > MAX_EXPANDED:
+                    raise ConversionError("压缩包解压后过大或条目过多")
+                if not (member.isfile() or member.isdir()):
+                    raise ConversionError("暂不支持含链接或特殊文件的压缩包")
+        fmt = (
+            "tar.gz"
+            if head[:2] == b"\x1f\x8b"
+            else "tar.bz2"
+            if head[:3] == b"BZh"
+            else "tar.xz"
+            if head[:6] == b"\xfd7zXZ\x00"
+            else "tar"
+        )
+        return FileInfo(
+            "archive", fmt, sorted(ARCHIVES - {fmt}), ["重新打包全部文件；不支持加密压缩包和符号链接。"]
+        )
+    except tarfile.ReadError:
+        pass
+    if ext in MEDIA_EXT:
+        if not caps["ffmpeg"]:
+            raise ConversionError("音视频引擎未安装，请先安装 FFmpeg")
+        result = command(
+            [caps["ffmpeg"], "-hide_banner", "-protocol_whitelist", "file,pipe", "-i", str(path)],
+            timeout=20,
+            allow_failure=True,
+        )
+        probe = result.stderr.decode(errors="replace")
+        video = any(
+            "Video:" in line and "attached pic" not in line
+            for line in probe.splitlines()
+            if "Stream " in line
+        )
+        audio = bool(re.search(r"Stream .*Audio:", probe))
+        if not (video or audio) or "Input #" not in probe:
+            raise ConversionError("无法识别音视频内容，请检查文件是否损坏")
+        container_match = re.search(r"Input #0, ([^:]+), from", probe)
+        container = container_match.group(1) if container_match else ""
+        if "mov,mp4" in container:
+            fmt = "mov" if head[8:12] == b"qt  " else "mp4" if video else "m4a"
+        elif "matroska,webm" in container:
+            fmt = "webm" if b"webm" in head else "mkv"
+        else:
+            fmt = next(
+                (
+                    candidate
+                    for candidate in ("mp3", "wav", "flac", "aac", "ogg", "avi")
+                    if candidate in container.split(",")
+                ),
+                None,
+            )
+        if not fmt:
+            raise ConversionError("暂不支持此音视频容器格式")
+        targets = (caps["video"] if video else []) + (caps["audio"] if audio else [])
+        notes = ["音视频将重新编码。视频转音频仅保留音轨，视频输出仅保留首个视频和音频轨。"]
+        return FileInfo("video" if video else "audio", fmt, [f for f in targets if f != fmt], notes)
+    if ext in {"txt", "md", "html"}:
+        if path.stat().st_size > 10 * MIB:
+            raise ConversionError("文本类文档最多支持 10 MB")
+        text = path.read_text(encoding="utf-8-sig")
+        if "\x00" in text or any(ord(c) < 32 and c not in "\r\n\t" for c in text):
+            raise ConversionError("文件不是有效的 UTF-8 文本")
+        if ext == "html" and not re.search(
+            r"<\s*(?:html|!doctype|head|body|p|div|h[1-6])\b", text, re.IGNORECASE
+        ):
+            raise ConversionError("文件内容不是 HTML")
+        return FileInfo(
+            "document",
+            ext,
+            [f for f in ("txt", "html", "docx", "pdf") if f != ext],
+            ["文本类转换保留文字段落；不保留复杂排版、图片或脚本。仅支持 UTF-8 文本。"],
+        )
+    raise ConversionError("暂不支持此文件类型；请查看支持格式列表")
+
+
+def office_info(fmt: str, caps: dict) -> FileInfo:
+    if caps["libreoffice"]:
+        group = (
+            {"pdf", "docx", "odt", "rtf", "txt"}
+            if fmt in {"doc", "docx", "odt", "rtf"}
+            else {"pdf", "xlsx", "ods", "csv"}
+            if fmt in {"xls", "xlsx", "ods"}
+            else {"pdf", "pptx", "odp"}
+        )
+        return FileInfo(
+            "document",
+            fmt,
+            sorted(group - {fmt}),
+            ["Office 转换由 LibreOffice 完成，复杂字体或排版可能变化。表格转 CSV 仅保留当前工作表。"],
+        )
+    if fmt == "docx":
+        return FileInfo(
+            "document",
+            fmt,
+            ["txt", "html", "pdf"],
+            [
+                "当前使用文本转换：保留段落和表格文字，不保留图片及复杂排版。安装 LibreOffice 可启用完整 Office 转换。"
+            ],
+        )
+    raise ConversionError("此 Office 文件需要 LibreOffice 引擎，请安装后重试")
+
+
+def document_text(source: Path, fmt: str) -> str:
+    if fmt == "pdf":
+        text = "\n\n".join(page.extract_text() or "" for page in PdfReader(source).pages)
+        if not text.strip():
+            raise ConversionError("此 PDF 没有可提取的文字，扫描件需要 OCR（第一版暂不支持）")
+        return text
+    if fmt == "docx":
+        doc = Document(source)
+        parts = [p.text for p in doc.paragraphs]
+        parts.extend("\t".join(c.text for c in row.cells) for table in doc.tables for row in table.rows)
+        return "\n".join(parts)
+    text = source.read_text(encoding="utf-8-sig")
+    if fmt in {"html", "md"}:
+        soup = BeautifulSoup(markdown.markdown(text) if fmt == "md" else text, "html.parser")
+        for tag in soup(["script", "style"]):
+            tag.decompose()
+        text = soup.get_text("\n", strip=True)
+    return text
+
+
+def convert(source: Path, output: Path, info: FileInfo, target: str, caps: dict) -> None:
+    if target not in info.targets:
+        raise ConversionError("不支持此转换目标")
+    if info.category == "image":
+        with Image.open(source) as image:
+            image.seek(0)
+            frame = ImageOps.exif_transpose(image).convert("RGBA")
+            if target in {"jpg", "bmp", "pdf"}:
+                bg = Image.new("RGB", frame.size, "white")
+                bg.paste(frame, mask=frame.getchannel("A"))
+                frame = bg
+            if target == "gif":
+                frame = frame.convert("P", palette=Image.Palette.ADAPTIVE)
+            frame.save(
+                output, format="PDF" if target == "pdf" else {v: k for k, v in IMAGE_FORMATS.items()}[target]
+            )
+    elif info.category in {"video", "audio"}:
+        args = [
+            caps["ffmpeg"],
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            str(source),
+        ]
+        if target in caps["audio"]:
+            codecs = {
+                "mp3": "libmp3lame",
+                "wav": "pcm_s16le",
+                "flac": "flac",
+                "m4a": "aac",
+                "aac": "aac",
+                "ogg": "libvorbis",
+            }
+            args += ["-map", "0:a:0", "-vn", "-c:a", codecs[target]]
+        else:
+            args += [
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0?",
+                "-vf",
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-c:v",
+                "libvpx-vp9" if target == "webm" else "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "libopus" if target == "webm" else "aac",
+            ]
+            if target in {"mp4", "mov"}:
+                args += ["-movflags", "+faststart"]
+        command(args + ["-threads", "2", str(output)], output_limit=output)
+    elif info.category == "archive":
+        repackage(source, output, target)
+    elif info.format in OFFICE and caps["libreoffice"]:
+        profile = output.parent / "office-profile"
+        office_out = output.parent / "office-output"
+        office_out.mkdir()
+        command(
+            [
+                caps["libreoffice"],
+                f"-env:UserInstallation={profile.as_uri()}",
+                "--headless",
+                "--convert-to",
+                target,
+                "--outdir",
+                str(office_out),
+                str(source),
+            ]
+        )
+        generated = list(office_out.glob("*." + target))
+        if len(generated) != 1 or not generated[0].stat().st_size:
+            raise ConversionError("LibreOffice 未生成有效结果")
+        shutil.move(generated[0], output)
+        shutil.rmtree(profile, ignore_errors=True)
+        shutil.rmtree(office_out, ignore_errors=True)
+    else:
+        text = document_text(source, info.format)
+        if len(text) > 2_000_000:
+            raise ConversionError("文档文字量过大，最多支持 200 万字符")
+        if target == "txt":
+            output.write_text(text, encoding="utf-8")
+        elif target == "html":
+            output.write_text(
+                '<!doctype html><html lang="zh"><meta charset="utf-8"><title>转换文档</title><body><pre style="white-space:pre-wrap">'
+                + html.escape(text)
+                + "</pre></body></html>",
+                encoding="utf-8",
+            )
+        elif target == "docx":
+            doc = Document()
+            for line in text.splitlines():
+                doc.add_paragraph(line)
+            doc.save(output)
+        elif target == "pdf":
+            pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
+            style = getSampleStyleSheet()["Normal"]
+            style.fontName, style.fontSize, style.leading, style.wordWrap = "STSong-Light", 11, 17, "CJK"
+            story = []
+            for line in text.splitlines():
+                story.extend([Paragraph(html.escape(line) or "&#160;", style), Spacer(1, 4)])
+            SimpleDocTemplate(str(output)).build(story or [Paragraph("&#160;", style)])
+    if not output.exists():
+        raise ConversionError("未生成转换结果")
+    if output.stat().st_size > MAX_EXPANDED:
+        output.unlink()
+        raise ConversionError("转换结果超过 512 MB 限制")
+
+
+def repackage(source: Path, output: Path, target: str) -> None:
+    # Stream members without extracting paths to the filesystem.
+    total = 0
+    count = 0
+    with (
+        zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED)
+        if target == "zip"
+        else tarfile.open(
+            output, {"tar": "w", "tar.gz": "w:gz", "tar.bz2": "w:bz2", "tar.xz": "w:xz"}[target]
+        ) as dst,
+        zipfile.ZipFile(source) if zipfile.is_zipfile(source) else tarfile.open(source) as src,
+    ):
+        members = src.infolist() if isinstance(src, zipfile.ZipFile) else src
+        for member in members:
+            is_zip = isinstance(src, zipfile.ZipFile)
+            name = member.filename if is_zip else member.name
+            safe_name(name)
+            size = member.file_size if is_zip else member.size
+            directory = member.is_dir() if is_zip else member.isdir()
+            count += 1
+            total += size
+            if count > MAX_MEMBERS or total > MAX_EXPANDED:
+                raise ConversionError("压缩包解压后超过安全限制")
+            if not is_zip and not (member.isfile() or directory):
+                raise ConversionError("压缩包包含特殊文件")
+            if is_zip and stat.S_ISLNK(member.external_attr >> 16):
+                raise ConversionError("压缩包包含符号链接")
+            if directory:
+                if isinstance(dst, zipfile.ZipFile):
+                    dst.writestr(name.rstrip("/") + "/", b"")
+                else:
+                    item = tarfile.TarInfo(name)
+                    item.type = tarfile.DIRTYPE
+                    dst.addfile(item)
+                continue
+            stream = src.open(member) if is_zip else src.extractfile(member)
+            with stream:
+                if isinstance(dst, zipfile.ZipFile):
+                    with dst.open(name, "w", force_zip64=True) as writer:
+                        shutil.copyfileobj(stream, writer, length=MIB)
+                else:
+                    item = tarfile.TarInfo(name)
+                    item.size = size
+                    dst.addfile(item, stream)
