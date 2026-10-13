@@ -83,7 +83,7 @@ def test_text_docx_html_pdf(client):
     txt_data, _ = convert(client, doc_item, "txt")
     assert "你好，格式转换。" in txt_data.decode()
     pdf_item = upload(client, "notes.pdf", pdf_data)
-    assert pdf_item["targets"] == ["txt"]
+    assert pdf_item["targets"] == ["txt", "png", "jpg", "webp"]
     pdf_text, _ = convert(client, pdf_item, "txt")
     assert b"Hello converter" in pdf_text
 

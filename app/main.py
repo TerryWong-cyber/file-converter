@@ -9,26 +9,28 @@ import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from . import config
 from .converters import (
     ARCHIVES,
-    IMAGE_FORMATS,
+    ICO_SIZES,
     OFFICE,
     ConversionError,
     FileInfo,
     capabilities,
     convert,
     extension,
+    image_inputs,
     inspect_file,
 )
+from .pdf_images import MAX_IMAGES, MAX_PAGES, TARGETS, run_worker, validate_export
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +51,10 @@ class Job:
     id: str
     file_id: str
     target: str
+    file_ids: list[str] = field(default_factory=list)
+    kind: str = "convert"
+    pages: list[int] = field(default_factory=list)
+    result_count: int = 1
     status: str = "queued"
     error: str | None = None
     result: Path | None = None
@@ -59,7 +65,18 @@ class Job:
 
 
 class ConvertRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     target: str = Field(min_length=1, max_length=12)
+    pages: str = Field(default="", max_length=1000)
+    dpi: int = Field(default=150, ge=72, le=300, strict=True)
+    quality: int = Field(default=90, ge=50, le=100, strict=True)
+
+
+class MergeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    file_ids: list[str] = Field(min_length=1, max_length=MAX_IMAGES)
+    layout: Literal["original", "a4"] = "original"
+    dpi: int = Field(default=150, ge=72, le=300, strict=True)
 
 
 def public_file(item: Upload) -> dict:
@@ -77,6 +94,10 @@ def public_job(item: Job) -> dict:
     return {
         "id": item.id,
         "file_id": item.file_id,
+        "file_ids": item.file_ids or [item.file_id],
+        "kind": item.kind,
+        "pages": item.pages,
+        "result_count": item.result_count,
         "target": item.target,
         "status": item.status,
         "error": item.error,
@@ -98,10 +119,13 @@ def create_app() -> FastAPI:
     semaphore = asyncio.Semaphore(config.WORKERS)
 
     def remove(item: Upload) -> None:
+        related = [job for job in jobs.values() if item.id in (job.file_ids or [job.file_id])]
+        for job in related:
+            if job.result:
+                shutil.rmtree(job.result.parent, ignore_errors=True)
+            jobs.pop(job.id, None)
         shutil.rmtree(item.path.parent, ignore_errors=True)
         uploads.pop(item.id, None)
-        for key in [key for key, job in jobs.items() if job.file_id == item.id]:
-            jobs.pop(key, None)
 
     async def cleanup() -> None:
         while True:
@@ -160,7 +184,7 @@ def create_app() -> FastAPI:
                     "id": "image",
                     "label": "图片",
                     "max_size": config.LIMITS["image"],
-                    "formats": list(IMAGE_FORMATS.values()),
+                    "formats": image_inputs(),
                 },
                 {
                     "id": "document",
@@ -191,6 +215,16 @@ def create_app() -> FastAPI:
             "engines": {"ffmpeg": bool(caps.get("ffmpeg")), "libreoffice": bool(caps.get("libreoffice"))},
             "ttl_seconds": config.TTL,
             "max_batch": 10,
+            "ico_sizes": list(ICO_SIZES),
+            "pdf_images": {
+                "targets": list(TARGETS),
+                "dpi_min": 72,
+                "dpi_max": 300,
+                "default_dpi": 150,
+                "max_pages": MAX_PAGES,
+                "max_images": MAX_IMAGES,
+                "layouts": ["original", "a4"],
+            },
             "notes": [
                 "文本类文档限制 10 MB；图片限制 4000 万像素。",
                 "压缩包展开限制 512 MB / 2000 个条目。",
@@ -263,7 +297,7 @@ def create_app() -> FastAPI:
                 pass
         return total
 
-    async def run_job(job: Job, item: Upload):
+    async def run_job(job: Job, item: Upload, worker_spec: dict | None = None):
         nonlocal reserved_bytes
         reserved = False
         work = item.path.parent / job.id
@@ -276,14 +310,24 @@ def create_app() -> FastAPI:
                     raise ConversionError("临时存储不足以容纳转换副本，请删除部分文件后重试")
                 reserved_bytes += 512 * config.MIB
                 reserved = True
-                await run_in_threadpool(convert, item.path, output, item.info, job.target, caps)
+                if worker_spec:
+                    result = await run_in_threadpool(run_worker, work, worker_spec)
+                    output = work / result["output"]
+                    job.pages = result["pages"]
+                    job.result_count = result["result_count"]
+                else:
+                    await run_in_threadpool(convert, item.path, output, item.info, job.target, caps)
                 job.result = output
                 stem = Path(item.name).stem
                 for suffix in ("tar.gz", "tar.bz2", "tar.xz"):
                     if item.name.lower().endswith("." + suffix):
                         stem = item.name[: -(len(suffix) + 1)]
                         break
-                job.filename = stem + "_converted." + job.target
+                job.filename = (
+                    "images_merged.pdf"
+                    if job.kind == "images_to_pdf"
+                    else stem + ("_pages" + output.suffix if worker_spec else "_converted." + job.target)
+                )
                 job.size = output.stat().st_size
                 job.status = "completed"
         except Exception as exc:
@@ -296,25 +340,75 @@ def create_app() -> FastAPI:
         finally:
             if reserved:
                 reserved_bytes -= 512 * config.MIB
-            item.active = False
-            item.expires = time.time() + config.TTL
-            job.expires = item.expires
+            expires = time.time() + config.TTL
+            for file_id in job.file_ids or [item.id]:
+                source = uploads.get(file_id)
+                if source:
+                    source.active = False
+                    source.expires = expires
+            job.expires = expires
 
     @api.post("/api/files/{file_id}/convert", status_code=202)
     async def start(file_id: str, body: ConvertRequest):
         item = get_upload(file_id)
         if body.target not in item.info.targets:
             raise HTTPException(422, "不支持此转换目标，请选择上传结果中提供的格式")
+        spec = None
+        if item.info.format == "pdf" and body.target in TARGETS:
+            chosen = await run_in_threadpool(validate_export, item.path, body.pages, body.dpi)
+            spec = {
+                "mode": "export",
+                "source": str(item.path),
+                "pages": chosen,
+                "dpi": body.dpi,
+                "quality": body.quality,
+                "target": body.target,
+            }
+        elif body.model_fields_set - {"target"}:
+            raise HTTPException(422, "页码和清晰度参数仅适用于 PDF 转图片")
+        item = get_upload(file_id)
         if item.active:
             raise HTTPException(409, "此文件已有正在运行的转换任务")
         if sum(j.status in {"queued", "converting"} for j in jobs.values()) >= 16:
             raise HTTPException(429, "转换队列已满，请稍后重试")
-        if sum(j.file_id == item.id for j in jobs.values()) >= 10:
+        if sum(item.id in (j.file_ids or [j.file_id]) for j in jobs.values()) >= 10:
             raise HTTPException(429, "此文件已生成 10 个转换任务，请删除文件后重新上传")
         item.active = True
         job = Job(uuid.uuid4().hex, file_id, body.target)
         jobs[job.id] = job
-        task = asyncio.create_task(run_job(job, item))
+        task = asyncio.create_task(run_job(job, item, spec))
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        return public_job(job)
+
+    @api.post("/api/images/merge", status_code=202)
+    async def merge(body: MergeRequest):
+        if len(set(body.file_ids)) != len(body.file_ids):
+            raise HTTPException(422, "合成列表不能包含重复图片")
+        sources = [get_upload(file_id) for file_id in body.file_ids]
+        if any(source.info.category != "image" for source in sources):
+            raise HTTPException(422, "仅能合成已识别的图片文件")
+        if any(source.info.format == "svg" for source in sources):
+            raise HTTPException(422, "SVG 请先转为 PNG，再参与图片合成")
+        if any(source.active for source in sources):
+            raise HTTPException(409, "选中的图片已有运行中的任务")
+        if sum(j.status in {"queued", "converting"} for j in jobs.values()) >= 16:
+            raise HTTPException(429, "转换队列已满，请稍后重试")
+        if any(
+            sum(source.id in (j.file_ids or [j.file_id]) for j in jobs.values()) >= 10 for source in sources
+        ):
+            raise HTTPException(429, "选中的图片已达任务上限，请重新上传")
+        for source in sources:
+            source.active = True
+        job = Job(uuid.uuid4().hex, sources[0].id, "pdf", file_ids=body.file_ids, kind="images_to_pdf")
+        jobs[job.id] = job
+        spec = {
+            "mode": "merge",
+            "sources": [str(source.path) for source in sources],
+            "layout": body.layout,
+            "dpi": body.dpi,
+        }
+        task = asyncio.create_task(run_job(job, sources[0], spec))
         tasks.add(task)
         task.add_done_callback(tasks.discard)
         return public_job(job)
@@ -323,7 +417,8 @@ def create_app() -> FastAPI:
         job = jobs.get(job_id)
         if not job:
             raise HTTPException(404, "任务不存在或已过期")
-        get_upload(job.file_id)
+        for file_id in job.file_ids or [job.file_id]:
+            get_upload(file_id)
         return job
 
     @api.get("/api/jobs/{job_id}")
@@ -341,6 +436,15 @@ def create_app() -> FastAPI:
             media_type="application/octet-stream",
             headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"},
         )
+
+    @api.delete("/api/jobs/{job_id}", status_code=204)
+    async def delete_result(job_id: str):
+        job = get_job(job_id)
+        if job.status in {"queued", "converting"}:
+            raise HTTPException(409, "任务运行中无法删除结果")
+        work = uploads[job.file_id].path.parent / job.id
+        shutil.rmtree(work, ignore_errors=True)
+        jobs.pop(job.id, None)
 
     @api.delete("/api/files/{file_id}", status_code=204)
     async def delete(file_id: str):

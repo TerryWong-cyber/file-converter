@@ -3,7 +3,23 @@ name = "file-converter"
 version = "0.1.0"
 description = "Local temporary-file conversion API"
 requires-python = ">=3.11"
-dependencies = ["fastapi>=0.115,<1", "uvicorn[standard]>=0.34,<1", "python-multipart>=0.0.20", "pillow>=11.1,<13", "pypdf>=5,<7", "python-docx>=1.1,<2", "beautifulsoup4>=4.13,<5", "markdown>=3.7,<4", "reportlab>=4.3,<5", "imageio-ffmpeg>=0.6,<1"]
+dependencies = [
+    "fastapi>=0.115,<1",
+    "uvicorn[standard]>=0.34,<1",
+    "python-multipart>=0.0.20",
+    "pillow>=11.3,<13",
+    "pypdf>=5,<7",
+    "python-docx>=1.1,<2",
+    "beautifulsoup4>=4.13,<5",
+    "markdown>=3.7,<4",
+    "reportlab>=4.3,<5",
+    "imageio-ffmpeg>=0.6,<1",
+    "pypdfium2>=4.30,<6",
+    "pillow-heif>=1,<2",
+    "cairosvg>=2.7,<3",
+    "mammoth>=1.9,<2",
+    "markdownify>=1.2,<2",
+]
 
 [dependency-groups]
 dev = ["pytest>=8,<10", "httpx>=0.28,<1", "ruff>=0.11,<1", "openpyxl>=3.1,<4", "python-pptx>=1,<2"]

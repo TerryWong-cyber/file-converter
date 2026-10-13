@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import math
 import os
 import re
 import shutil
@@ -15,10 +16,9 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 import imageio_ffmpeg
-import markdown
-from bs4 import BeautifulSoup
 from docx import Document
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, features
+from pillow_heif import register_heif_opener
 from pypdf import PdfReader
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.pdfbase import pdfmetrics
@@ -28,6 +28,7 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
 from .config import MIB, TIMEOUT
 
 Image.MAX_IMAGE_PIXELS = 40_000_000
+register_heif_opener(thumbnails=False, decode_threads=2)
 warnings.filterwarnings("error", category=Image.DecompressionBombWarning)
 IMAGE_FORMATS = {
     "JPEG": "jpg",
@@ -37,7 +38,74 @@ IMAGE_FORMATS = {
     "BMP": "bmp",
     "TIFF": "tiff",
     "ICO": "ico",
+    "AVIF": "avif",
+    "HEIF": "heif",
 }
+ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
+
+
+def image_inputs() -> list[str]:
+    formats = [f for f in IMAGE_FORMATS.values() if f != "avif" or features.check("avif")] + ["heic"]
+    try:
+        import cairosvg  # noqa: F401
+    except (ImportError, OSError):
+        return formats
+    return formats + ["svg"]
+
+
+def image_targets(fmt: str) -> list[str]:
+    return [f for f in image_inputs() if f not in {fmt, "heic", "heif", "svg"}] + ["pdf"]
+
+
+def render_svg(source: Path, output: Path | None = None, target: str = "png") -> None:
+    # The fetcher also covers CSS imports, fonts and nested image references.
+    try:
+        from cairosvg.parser import Tree
+        from cairosvg.surface import PDFSurface, PNGSurface
+    except (ImportError, OSError) as exc:
+        raise ConversionError("SVG 引擎不可用，请安装 Cairo 并配置动态库搜索路径") from exc
+
+    def deny_fetch(url, resource_type):
+        raise ConversionError("SVG 不支持外部或嵌入资源，请将内容转换为内联矢量路径")
+
+    class LimitedPNGSurface(PNGSurface):
+        def _create_surface(self, width, height):
+            if not all(math.isfinite(v) and v >= 1 for v in (width, height)) or (
+                math.ceil(width) * math.ceil(height) > Image.MAX_IMAGE_PIXELS
+            ):
+                raise ConversionError("SVG 尺寸无效或超过 4000 万像素")
+            return super()._create_surface(width, height)
+
+    if source.stat().st_size > 10 * MIB:
+        raise ConversionError("SVG 最多支持 10 MB")
+    try:
+        import tinycss2
+        from defusedxml import ElementTree
+
+        data = source.read_bytes()
+        root = ElementTree.fromstring(data)
+        for node in root.iter():
+            for attribute, value in node.attrib.items():
+                if attribute.split("}")[-1] == "href" and value.strip() and not value.strip().startswith("#"):
+                    deny_fetch(value, "reference")
+            if node.tag.split("}")[-1] == "style":
+                for rule in tinycss2.parse_stylesheet(node.text or "", skip_comments=True):
+                    if rule.type == "at-rule" and rule.lower_at_keyword == "import":
+                        deny_fetch("", "css")
+        tree = Tree(bytestring=data, url_fetcher=deny_fetch, unsafe=False)
+        if tree.tag != "svg":
+            raise ConversionError("文件内容不是 SVG")
+        # Check and render with bounded raster dimensions, even for PDF output.
+        surface = LimitedPNGSurface(tree, str(output) if output and target == "png" else None, 96)
+        surface.finish()
+        if output and target == "pdf":
+            PDFSurface(tree, str(output), 96).finish()
+    except ConversionError:
+        raise
+    except Exception as exc:
+        raise ConversionError("无法读取 SVG，请检查尺寸、XML 内容及资源引用") from exc
+
+
 ARCHIVES = {"zip", "tar", "tar.gz", "tar.bz2", "tar.xz"}
 MEDIA_EXT = {"mp4", "mov", "mkv", "avi", "webm", "mp3", "wav", "flac", "aac", "m4a", "ogg"}
 OFFICE = {"doc", "docx", "odt", "rtf", "xls", "xlsx", "ods", "ppt", "pptx", "odp"}
@@ -55,6 +123,7 @@ class FileInfo:
     format: str
     targets: list[str]
     warnings: list[str]
+    page_count: int | None = None
 
 
 def command(
@@ -168,6 +237,14 @@ def inspect_file(path: Path, name: str, caps: dict) -> FileInfo:
     with path.open("rb") as stream:
         head = stream.read(1024)
     notes: list[str] = []
+    svg_root = re.match(
+        rb"^\s*(?:<\?xml[^>]*>\s*)?(?:<!--.*?-->\s*)*<(?:[A-Za-z_][\w.-]*:)?svg(?:\s|>)",
+        head.lstrip(b"\xef\xbb\xbf"),
+        re.DOTALL,
+    )
+    if ext == "svg" or svg_root:
+        render_svg(path)
+        return FileInfo("image", "svg", ["png", "pdf"], ["SVG 按静态内容渲染；不支持外部或嵌入资源。"])
     try:
         with Image.open(path) as picture:
             fmt = IMAGE_FORMATS.get(picture.format)
@@ -179,7 +256,7 @@ def inspect_file(path: Path, name: str, caps: dict) -> FileInfo:
             notes.append("多帧图片转换为其他格式时仅保留首帧。")
         notes.append("JPG / BMP 不支持透明度，透明区域将填充为白色。")
         return FileInfo(
-            "image", fmt, [f for f in IMAGE_FORMATS.values() if f != fmt and f != "ico"] + ["pdf"], notes
+            "image", fmt, image_targets(fmt), notes + ["ICO 包含 16–256 像素七种尺寸，保持比例并透明补边。"]
         )
     except (Image.UnidentifiedImageError, OSError):
         pass
@@ -189,9 +266,17 @@ def inspect_file(path: Path, name: str, caps: dict) -> FileInfo:
         reader = PdfReader(path)
         if reader.is_encrypted:
             raise ConversionError("暂不支持加密 PDF")
+        if not reader.pages:
+            raise ConversionError("PDF 不包含可转换的页面")
         if len(reader.pages) > 1000:
             raise ConversionError("PDF 最多支持 1000 页")
-        return FileInfo("document", "pdf", ["txt"], ["仅提取 PDF 中的文本，不包含 OCR、图片或原始排版。"])
+        return FileInfo(
+            "document",
+            "pdf",
+            ["txt", "png", "jpg", "webp"],
+            ["转图片保留页面外观；多页导出为 ZIP，单页直接下载图片。TXT 仅提取文字层，不包含 OCR。"],
+            len(reader.pages),
+        )
     if zipfile.is_zipfile(path):
         validate_zip(path)
         with zipfile.ZipFile(path) as z:
@@ -289,14 +374,19 @@ def inspect_file(path: Path, name: str, caps: dict) -> FileInfo:
         if "\x00" in text or any(ord(c) < 32 and c not in "\r\n\t" for c in text):
             raise ConversionError("文件不是有效的 UTF-8 文本")
         if ext == "html" and not re.search(
-            r"<\s*(?:html|!doctype|head|body|p|div|h[1-6])\b", text, re.IGNORECASE
+            r"<\s*(?:html|!doctype|head|body|p|div|h[1-6]|table|ul|ol|img|blockquote|pre|section|article)\b",
+            text,
+            re.IGNORECASE,
         ):
             raise ConversionError("文件内容不是 HTML")
         return FileInfo(
             "document",
             ext,
-            [f for f in ("txt", "html", "docx", "pdf") if f != ext],
-            ["文本类转换保留文字段落；不保留复杂排版、图片或脚本。仅支持 UTF-8 文本。"],
+            [f for f in ("txt", "md", "html", "docx", "pdf") if f != ext],
+            [
+                document_notes(),
+                "仅支持 UTF-8 文本；TXT 输出提取文字。PDF 在 LibreOffice 可用时保留结构，否则使用文字排版。",
+            ],
         )
     raise ConversionError("暂不支持此文件类型；请查看支持格式列表")
 
@@ -313,19 +403,25 @@ def office_info(fmt: str, caps: dict) -> FileInfo:
         return FileInfo(
             "document",
             fmt,
-            sorted(group - {fmt}),
-            ["Office 转换由 LibreOffice 完成，复杂字体或排版可能变化。表格转 CSV 仅保留当前工作表。"],
+            sorted((group | ({"md", "html"} if fmt == "docx" else set())) - {fmt}),
+            [document_notes()]
+            if fmt == "docx"
+            else ["Office 转换由 LibreOffice 完成，复杂字体或排版可能变化。表格转 CSV 仅保留当前工作表。"],
         )
     if fmt == "docx":
         return FileInfo(
             "document",
             fmt,
-            ["txt", "html", "pdf"],
-            [
-                "当前使用文本转换：保留段落和表格文字，不保留图片及复杂排版。安装 LibreOffice 可启用完整 Office 转换。"
-            ],
+            ["txt", "md", "html", "pdf"],
+            [document_notes(), "PDF 输出当前仅提取文字；安装 LibreOffice 可启用完整 Office 转换。"],
         )
     raise ConversionError("此 Office 文件需要 LibreOffice 引擎，请安装后重试")
+
+
+def document_notes() -> str:
+    from .rich_documents import NOTES
+
+    return NOTES
 
 
 def document_text(source: Path, fmt: str) -> str:
@@ -341,10 +437,9 @@ def document_text(source: Path, fmt: str) -> str:
         return "\n".join(parts)
     text = source.read_text(encoding="utf-8-sig")
     if fmt in {"html", "md"}:
-        soup = BeautifulSoup(markdown.markdown(text) if fmt == "md" else text, "html.parser")
-        for tag in soup(["script", "style"]):
-            tag.decompose()
-        text = soup.get_text("\n", strip=True)
+        from .rich_documents import document_html, text_blocks
+
+        text = "\n\n".join(text_blocks(document_html(source, fmt, preserve_front_matter=True)))
     return text
 
 
@@ -352,6 +447,9 @@ def convert(source: Path, output: Path, info: FileInfo, target: str, caps: dict)
     if target not in info.targets:
         raise ConversionError("不支持此转换目标")
     if info.category == "image":
+        if info.format == "svg":
+            render_svg(source, output, target)
+            return
         with Image.open(source) as image:
             image.seek(0)
             frame = ImageOps.exif_transpose(image).convert("RGBA")
@@ -361,8 +459,16 @@ def convert(source: Path, output: Path, info: FileInfo, target: str, caps: dict)
                 frame = bg
             if target == "gif":
                 frame = frame.convert("P", palette=Image.Palette.ADAPTIVE)
+            if target == "ico":
+                fitted = ImageOps.contain(frame, (256, 256), Image.Resampling.LANCZOS)
+                icon = Image.new("RGBA", (256, 256))
+                icon.paste(fitted, ((256 - fitted.width) // 2, (256 - fitted.height) // 2))
+                icon.save(output, format="ICO", sizes=[(size, size) for size in ICO_SIZES])
+                return
             frame.save(
-                output, format="PDF" if target == "pdf" else {v: k for k, v in IMAGE_FORMATS.items()}[target]
+                output,
+                format="PDF" if target == "pdf" else {v: k for k, v in IMAGE_FORMATS.items()}[target],
+                **({"max_threads": 2} if target == "avif" else {}),
             )
     elif info.category in {"video", "audio"}:
         args = [
@@ -407,6 +513,19 @@ def convert(source: Path, output: Path, info: FileInfo, target: str, caps: dict)
         command(args + ["-threads", "2", str(output)], output_limit=output)
     elif info.category == "archive":
         repackage(source, output, target)
+    elif info.format in {"md", "html", "docx"} and target in {"md", "html", "docx"}:
+        from .rich_documents import convert_document
+
+        convert_document(source, output, info.format, target)
+    elif info.format in {"md", "html"} and target == "pdf" and caps["libreoffice"]:
+        from .rich_documents import convert_document
+
+        structured = output.parent / "structured.docx"
+        try:
+            convert_document(source, structured, info.format, "docx")
+            convert(structured, output, FileInfo("document", "docx", ["pdf"], []), "pdf", caps)
+        finally:
+            structured.unlink(missing_ok=True)
     elif info.format in OFFICE and caps["libreoffice"]:
         profile = output.parent / "office-profile"
         office_out = output.parent / "office-output"
@@ -435,6 +554,10 @@ def convert(source: Path, output: Path, info: FileInfo, target: str, caps: dict)
             raise ConversionError("文档文字量过大，最多支持 200 万字符")
         if target == "txt":
             output.write_text(text, encoding="utf-8")
+        elif target == "md":
+            from markdownify import markdownify
+
+            output.write_text(markdownify("<pre>" + html.escape(text) + "</pre>") + "\n", encoding="utf-8")
         elif target == "html":
             output.write_text(
                 '<!doctype html><html lang="zh"><meta charset="utf-8"><title>转换文档</title><body><pre style="white-space:pre-wrap">'
@@ -452,8 +575,10 @@ def convert(source: Path, output: Path, info: FileInfo, target: str, caps: dict)
             style = getSampleStyleSheet()["Normal"]
             style.fontName, style.fontSize, style.leading, style.wordWrap = "STSong-Light", 11, 17, "CJK"
             story = []
-            for line in text.splitlines():
-                story.extend([Paragraph(html.escape(line) or "&#160;", style), Spacer(1, 4)])
+            paragraphs = text.split("\n\n") if info.format in {"md", "html"} else text.splitlines()
+            for paragraph in paragraphs:
+                markup = html.escape(paragraph).replace("\n", "<br/>")
+                story.extend([Paragraph(markup or "&#160;", style), Spacer(1, 4)])
             SimpleDocTemplate(str(output)).build(story or [Paragraph("&#160;", style)])
     if not output.exists():
         raise ConversionError("未生成转换结果")
