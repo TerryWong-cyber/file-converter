@@ -27,18 +27,20 @@ npm run dev
 
 | 类别 | 输入 | 输出 | 默认单文件限额 |
 | --- | --- | --- | --- |
-| 图片 | JPG/JPEG、PNG、WebP、GIF、BMP、TIFF、ICO、HEIC/HEIF、AVIF | JPG、PNG、WebP、GIF、BMP、TIFF、AVIF、多尺寸 ICO、单页 PDF | 25 MB / 4000 万像素 |
+| 图片 | JPG/JPEG、PNG、WebP、GIF、BMP、TIFF、ICO、HEIC/HEIF、AVIF | JPG、PNG、WebP、GIF、BMP、TIFF、AVIF、多尺寸 ICO、PDF；GIF 可转 MP4 | 25 MB / 4000 万像素 |
 | SVG | SVG 矢量图片 | PNG、矢量 PDF | 10 MB / 渲染最多 4000 万像素 |
 | 基础文档 | UTF-8 TXT、Markdown、HTML、DOCX | TXT、Markdown、HTML、DOCX、PDF，按输入过滤 | 50 MB；TXT/MD/HTML 额外限制 10 MB |
 | PDF | 未加密 PDF（含扫描件） | PNG/JPG/WebP；有文字层时可转 TXT | 50 MB / 1000 页；图片单次最多 100 页 |
+| 数据表格 | UTF-8 CSV/TSV、表格 JSON、XLSX | CSV/TSV/JSON/XLSX；XLSX 可拆为独立 XLSX | 50 MB；CSV/TSV/JSON 限制 10 MB，不需 LibreOffice |
 | Office 增强 | DOC/DOCX/ODT/RTF、XLS/XLSX/ODS、PPT/PPTX/ODP | 同类 Office 格式、PDF；表格另支持 CSV | 50 MB，需 LibreOffice |
-| 视频 | MP4、MOV、MKV、AVI、WebM | MP4、MOV、MKV、WebM；有音轨时可提取音频 | 500 MB |
+| 视频 | MP4、MOV、MKV、AVI、WebM | MP4、MOV、MKV、WebM、GIF/动态 WebP 片段；有音轨时可提取音频 | 500 MB |
 | 音频 | MP3、WAV、FLAC、AAC、M4A、OGG | MP3、WAV、FLAC、AAC、M4A、OGG | 100 MB |
-| 压缩包 | ZIP、TAR、TAR.GZ/TGZ、TAR.BZ2、TAR.XZ | ZIP、TAR、TAR.GZ、TAR.BZ2、TAR.XZ | 200 MB |
+| 压缩包 | ZIP、7Z、RAR、TAR、TAR.GZ/TGZ、TAR.BZ2、TAR.XZ | ZIP ↔ 7Z；RAR → ZIP/7Z；原有 ZIP/TAR 互转 | 200 MB |
+| 单文件压缩 | 任意文件；独立 GZ/BZ2/XZ 压缩流 | GZ/BZ2/XZ 压缩；解压恢复原文件字节 | 未识别文件 200 MB；已识别文件沿用所属类别限额 |
 
-上传 API 返回的 `targets` 才是当前文件可用的目标。前端不构造任意转换矩阵；缺少引擎或编码器时移除相关目标，排除源格式。
+上传 API 返回的 `targets` 才是当前文件可用的目标。前端不构造任意转换矩阵；缺少引擎或编码器时移除相关目标，通常排除源格式；XLSX 支持同格式拆表导出。
 
-- 图片按实际内容识别。转 JPG/BMP/PDF 使用白底；多帧图片只转换首帧；不保留 EXIF 等原始元数据。
+- 图片按实际内容识别。转 JPG/BMP/PDF 使用白底；GIF ↔ WebP 保留动画与帧时长，TIFF 转 PDF 每帧一页，其他图片目标只转换首帧；不保留 EXIF 等原始元数据。
 - HEIC/HEIF 由 pillow-heif 解码，可转 JPG/PNG/WebP 等格式；不提供 HEIC/HEIF 输出。HDR 输入转换为 8 位图片。AVIF 支持读写，实际可用格式跟随 Pillow 构建能力。
 - ICO 输出为一个文件，包含 16、24、32、48、64、128、256 像素七个版本。保持原图比例并透明补边；小图会放大，大图会缩小。
 - SVG 按 96 DPI 渲染 PNG，PDF 保留矢量路径。仅支持静态内联矢量内容；禁止 XML 实体、外部 CSS、外部/本地/嵌入资源引用，不执行脚本。支持 `viewBox` 定义尺寸。
@@ -49,10 +51,41 @@ npm run dev
 - HTML 输出清除脚本、事件属性、危险链接、表单及外部样式。内嵌图片最多 100 张、单张 10 MB、合计 25 MB / 1 亿像素；表格最多 100 列、1000 行及 10000 个单元格，DOCX 列表最多 9 层。
 - Markdown/HTML → PDF 在 LibreOffice 可用时沿用结构化 DOCX 排版，保留标题、列表、表格、链接与内嵌位图；缺少引擎时使用文字 PDF。TXT 输出和文字 PDF 仅在段落边界换行，行内粗体、链接、代码及源文本软换行不会拆成新段落；显式换行和代码块保留。TXT 和文字 PDF 保留顶部 YAML 元数据的原始行。TXT → HTML 保留并转义原文。中文文本 PDF 使用 ReportLab CID 字体，其他语言需要适配字体。
 - PDF 转 TXT 仅提取文字层，无 OCR，不做 PDF → Word 排版重建。扫描件支持转图片；加密 PDF 不支持。
-- LibreOffice 可用时，Office 格式互转及 Office → PDF 使用完整格式转换引擎；DOCX → Markdown/HTML 使用上述结构转换。复杂字体和排版仍可能变化。表格转 CSV 仅保留当前工作表。分别限定文档、表格、演示文稿的目标。
+- LibreOffice 可用时，Office 格式互转及 Office → PDF 使用完整格式转换引擎；DOCX → Markdown/HTML 使用上述结构转换。复杂字体和排版仍可能变化。XLS/ODS 转 CSV 由 LibreOffice 导出当前工作表；XLSX 使用原生表格转换，可选单表或全部工作表。分别限定文档、表格、演示文稿的目标。
 - FFmpeg 真正重新编码；视频只保留首个视频轨和可选首个音频轨，视频转音频只保留首个音轨，不保留字幕等附属流。识别实际容器，不信任浏览器 MIME。
 - 压缩包流式重新打包，不向任意路径解压。拒绝路径穿越、符号链接、特殊文件和加密条目，展开限制 512 MB / 2000 个条目。不支持 RAR、7Z、独立 GZ（非 TAR.GZ），不会执行包内文件。
 - 音视频优先使用系统 FFmpeg，否则使用 `imageio-ffmpeg` 随包提供的二进制。完整 Office 能力需安装 LibreOffice。
+
+## 表格转换规则
+
+CSV/TSV ↔ XLSX、CSV/TSV ↔ JSON、JSON ↔ XLSX 使用 openpyxl 和标准库，不依赖 LibreOffice。CSV/TSV 读取 UTF-8（可带 BOM），输出 UTF-8 BOM；使用标准引号规则，保留单元格内的换行、引号和分隔符。导入的所有 CSV/TSV 单元格按文本保存，避免前导零、日期和编号被自动改写。
+
+JSON 只接受以下结构，不猜测任意嵌套数据：
+
+```json
+[{"编号": "001", "金额": 3}, {"编号": "002", "备注": "中文"}]
+```
+
+对象数组按字段首次出现顺序建立列，缺失字段为 null；空数组不接受，空表使用明确的 columns/rows：
+
+```json
+{"columns": ["编号", "金额"], "rows": [["001", 3], ["002", null]]}
+```
+
+多工作表使用以下格式（每表可含零条数据行）：
+
+```json
+{"sheets": [{"name": "销售", "columns": ["编号", "金额"], "rows": [["001", 3]]}, {"name": "成本", "columns": ["项目"], "rows": []}]}
+```
+
+- JSON 单元格只接受字符串、数字、布尔值和 null；拒绝嵌套对象/数组、重复字段、NaN/Infinity、不齐整的行。JSON 导出使用 columns/rows；首行作为列名，必须非空且唯一。
+- 多表导出 CSV/TSV/JSON 默认 ZIP，每表一个文件；选择单表时直接下载文件。JSON 多表转 XLSX 合入一个工作簿；XLSX → XLSX 将工作表拆为独立工作簿，多表打包 ZIP。
+- JSON 输出也可设置 `bundle: "workbook"`，合为一个包含 sheets 的 JSON。可用 `sheets: ["销售", "成本"]` 选择工作表及导出顺序，不传则导出全部。
+- `formula_mode` 默认为 `values`，读取 XLSX 中已保存的公式缓存结果；无缓存时任务失败并提示重算保存，或使用 `formulas` 导出公式文本。服务不计算公式；写入 XLSX 的公式文本始终为普通字符串。
+- 转换保留单元格数据，不保留样式、图表、合并关系、宏或分页。日期/时间转为 ISO 文本；JSON 大于 15 位的整数写入 XLSX 时转文本以保持精度；CSV/TSV 不保留 JSON 类型，null 输出为空单元格。
+- 最多 50 张工作表，每表 100000 行（含列名）、256 列，全部合计 100 万单元格；单元格文本最多 32767 字符。工作表名称遵循 Excel 命名规则；转换结果及 ZIP 内文件合计最多 512 MB。
+
+请求示例：`POST /api/files/{id}/convert`，内容为 `{"target":"csv","sheets":["销售"],"formula_mode":"values"}`。上传响应的 `sheets` 提供可选工作表名称；多表 ZIP 任务的 `result_count` 为导出文件数，下载文件名使用实际扩展名。
 
 ## Docker 完整引擎环境
 
@@ -132,3 +165,42 @@ PDF 导出沿用 `POST /api/files/{id}/convert`，例如：
 均返回 202，通过现有任务状态和下载接口获取结果。任务返回新增 `file_ids`、`kind`、`pages`、`result_count`。`DELETE /api/jobs/{id}` 仅删除该任务与结果，不删除上传源；运行中返回 409。能力接口包含 `pdf_images` 选项和上传 PDF 的 `page_count`。
 
 渲染参考：[PDFium / pypdfium2 API](https://pypdfium2.readthedocs.io/en/stable/python_api.html)。
+
+
+## 动画、视频片段与多帧 TIFF
+
+- GIF ↔ 动态 WebP 使用全部帧，保留帧时长、透明度与循环语义。WebP 半透明转 GIF 时受 GIF 单色透明限制；GIF 帧时长以 10 ms 为单位。缺失或为零的帧时长规范为至少 10 ms（缺失默认 100 ms）。
+- GIF → MP4 播放一轮，不重复源文件循环设置；输出 H.264、无音轨，奇数尺寸补到偶数，MP4 不支持透明度。
+- 视频 → GIF/WebP 默认截取前 5 秒、12 FPS、最大宽度 480，保持比例且不放大。输出循环播放、不含音频。可在前端选择目标后设置片段参数；片段超出视频尾部时输出实际可用帧，起始位置没有帧时任务失败。
+- 多帧 TIFF → PDF 按帧顺序每帧一页，各页保留自身尺寸与方向，透明区域填白。页面尺寸沿用普通图片转 PDF 的规则（1 像素 = 1 PDF 点）。多图合成接口仍每个文件取首帧。
+- GIF/WebP/TIFF 输入限制 1000 帧、累计 1 亿像素；转换在独立进程中执行并沿用超时与 512 MB 输出限制。FFmpeg 输出目标按实际编码器能力提供。
+
+视频片段请求仍使用 `POST /api/files/{id}/convert`：
+
+```json
+{ "target": "webp", "start": 2.5, "duration": 4, "fps": 12, "width": 480 }
+```
+
+`start` 为起始秒数（0–86400），`duration` 为时长秒数（0.1–30），`fps` 为整数帧率（1–30），`width` 为整数最大宽度（16–1280）。这些参数仅接受视频转 GIF/WebP；其他转换传入时返回 422。GIF 转 WebP/MP4、WebP 转 GIF、TIFF 转 PDF 只需传 `target`。上传返回 `frame_count`，TIFF 同时返回 `page_count`；能力接口新增 `animated_media` 默认值及限制。
+
+实现参考：[Pillow 多帧格式说明](https://pillow.readthedocs.io/en/stable/handbook/image-file-formats.html)、[FFmpeg 滤镜文档](https://ffmpeg.org/ffmpeg-filters.html)。
+
+
+## 7Z、RAR 与独立压缩流
+
+- ZIP ↔ 7Z、RAR → ZIP/7Z 保留文件内容、目录结构、中文文件名与空目录。不生成 RAR；不支持加密、分卷、符号链接、硬链接或特殊文件。
+- 7Z 使用 `py7zr`；RAR 使用 `rarfile` 和系统解码器（推荐 `unar`/`unrar`，或支持 RAR 的 `7z`/`7zz`）。Docker 安装 `unar`；macOS 可执行 `brew install unar`。缺少解码器时隐藏 RAR 输入能力并给出明确错误。
+- 任意文件可压缩为独立 GZ/BZ2/XZ，压缩整个原文件，下载名为 `原文件名.gz` 等；不添加 TAR 层。前端选择「压缩包」分类时文件选择器允许任意文件。已识别文件也提供单文件压缩目标；无专用转换器的文件仅提供三个压缩目标。
+- 独立 GZ/BZ2/XZ 上传后选择「原文件（解压）」，恢复完整字节，下载名移除最后一个压缩后缀。文件名与实际内容不符时使用 `_decompressed.bin`，不信任流内部的原始文件名。支持空文件压缩流。
+- 仍将真正的 TAR.GZ/TAR.BZ2/TAR.XZ 识别为目录打包格式，沿用原有互转。独立流仅解压，不自动打开或转换里面的文件。
+- 展开最多 512 MB / 2000 条；新增 7Z/RAR 及独立流的识别和转换在带超时的独立进程中执行。7Z/RAR 重打包使用生成的临时路径，检查目录冲突，并预留最多 1 GB 工作空间；完成或失败后清理中间文件。
+
+继续使用 `POST /api/files/{id}/convert`：
+
+```json
+{ "target": "7z" }
+```
+
+单文件压缩的目标为 `gz` / `bz2` / `xz`；独立流解压的目标为 `original`。这些操作只接受 `target`，额外转换参数返回 422。`/api/capabilities` 新增 `archive_options`，返回独立压缩目标、解压目标、RAR 引擎状态和展开限制。
+
+实现参考：[py7zr API](https://py7zr.readthedocs.io/en/latest/api.html)、[rarfile API](https://rarfile.readthedocs.io/api.html)。

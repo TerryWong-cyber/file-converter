@@ -79,7 +79,7 @@ def test_ico_contains_all_sizes_and_preserves_aspect(client, dimensions):
 def test_svg_real_png_and_vector_pdf(client):
     source = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 40"><rect width="40" height="40" fill="red"/></svg>'
     item = upload(client, "drawing.txt", source)
-    assert item["format"] == "svg" and item["targets"] == ["png", "pdf"]
+    assert item["format"] == "svg" and item["targets"] == ["png", "pdf", "gz", "bz2", "xz"]
     assert client.post("/api/images/merge", json={"file_ids": [item["id"]]}).status_code == 422
     data, _ = convert(client, item, "png")
     with Image.open(io.BytesIO(data)) as image:

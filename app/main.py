@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from . import config
+from .animated_media import DEFAULT_CLIP, MAX_FRAMES, MAX_TOTAL_PIXELS
 from .converters import (
     ARCHIVES,
     ICO_SIZES,
@@ -31,6 +32,8 @@ from .converters import (
     inspect_file,
 )
 from .pdf_images import MAX_IMAGES, MAX_PAGES, TARGETS, run_worker, validate_export
+from .tabular import FORMATS as TABLE_FORMATS
+from .tabular import MAX_CELLS, MAX_COLUMNS, MAX_ROWS, MAX_SHEETS, choose_sheets, convert_table
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +73,13 @@ class ConvertRequest(BaseModel):
     pages: str = Field(default="", max_length=1000)
     dpi: int = Field(default=150, ge=72, le=300, strict=True)
     quality: int = Field(default=90, ge=50, le=100, strict=True)
+    start: float = Field(default=0, ge=0, le=86400, allow_inf_nan=False)
+    duration: float = Field(default=5, ge=0.1, le=30, allow_inf_nan=False)
+    fps: int = Field(default=12, ge=1, le=30, strict=True)
+    width: int = Field(default=480, ge=16, le=1280, strict=True)
+    sheets: list[str] | None = Field(default=None, min_length=1, max_length=MAX_SHEETS)
+    formula_mode: Literal["values", "formulas"] = "values"
+    bundle: Literal["zip", "workbook"] = "zip"
 
 
 class MergeRequest(BaseModel):
@@ -190,8 +200,8 @@ def create_app() -> FastAPI:
                     "id": "document",
                     "label": "文档",
                     "max_size": config.LIMITS["document"],
-                    "formats": ["txt", "md", "html", "pdf", "docx"]
-                    + (sorted(OFFICE - {"docx"}) if caps.get("libreoffice") else []),
+                    "formats": ["txt", "md", "html", "pdf", "docx", *TABLE_FORMATS]
+                    + (sorted(OFFICE - {"docx", "xlsx"}) if caps.get("libreoffice") else []),
                 },
                 {
                     "id": "video",
@@ -209,13 +219,40 @@ def create_app() -> FastAPI:
                     "id": "archive",
                     "label": "压缩包",
                     "max_size": config.LIMITS["archive"],
-                    "formats": sorted(ARCHIVES),
+                    "formats": sorted(
+                        ARCHIVES | {"gz", "bz2", "xz"} | ({"rar"} if caps.get("rar") else set())
+                    ),
                 },
             ],
             "engines": {"ffmpeg": bool(caps.get("ffmpeg")), "libreoffice": bool(caps.get("libreoffice"))},
             "ttl_seconds": config.TTL,
             "max_batch": 10,
+            "archive_options": {
+                "stream_targets": ["gz", "bz2", "xz"],
+                "decompress_target": "original",
+                "rar": caps.get("rar", False),
+                "max_expanded": 512 * config.MIB,
+                "max_members": 2000,
+                "arbitrary_files": True,
+            },
             "ico_sizes": list(ICO_SIZES),
+            "tables": {
+                "formats": list(TABLE_FORMATS),
+                "max_sheets": MAX_SHEETS,
+                "max_rows": MAX_ROWS,
+                "max_columns": MAX_COLUMNS,
+                "max_cells": MAX_CELLS,
+            },
+            "animated_media": {
+                "video_targets": caps.get("animation", []),
+                "gif_to_mp4": caps.get("gif_mp4", False),
+                "defaults": DEFAULT_CLIP,
+                "max_duration": 30,
+                "max_fps": 30,
+                "max_width": 1280,
+                "max_frames": MAX_FRAMES,
+                "max_total_pixels": MAX_TOTAL_PIXELS,
+            },
             "pdf_images": {
                 "targets": list(TARGETS),
                 "dpi_min": 72,
@@ -300,23 +337,46 @@ def create_app() -> FastAPI:
     async def run_job(job: Job, item: Upload, worker_spec: dict | None = None):
         nonlocal reserved_bytes
         reserved = False
+        reservation = (
+            1024
+            if worker_spec
+            and worker_spec["mode"] == "archive"
+            and job.target not in {"gz", "bz2", "xz", "original"}
+            else 512
+        ) * config.MIB
         work = item.path.parent / job.id
         work.mkdir()
         output = work / ("result." + job.target)
         try:
             async with semaphore:
                 job.status = "converting"
-                if disk_usage() + reserved_bytes + 512 * config.MIB > config.DISK_LIMIT:
+                if disk_usage() + reserved_bytes + reservation > config.DISK_LIMIT:
                     raise ConversionError("临时存储不足以容纳转换副本，请删除部分文件后重试")
-                reserved_bytes += 512 * config.MIB
+                reserved_bytes += reservation
                 reserved = True
                 if worker_spec:
-                    result = await run_in_threadpool(run_worker, work, worker_spec)
+                    if worker_spec["mode"] == "table":
+                        result = await run_in_threadpool(
+                            convert_table,
+                            item.path,
+                            output,
+                            item.info.format,
+                            job.target,
+                            worker_spec["sheets"],
+                            worker_spec["formula_mode"],
+                            worker_spec["bundle"],
+                        )
+                    else:
+                        result = await run_in_threadpool(run_worker, work, worker_spec)
                     output = work / result["output"]
-                    job.pages = result["pages"]
+                    job.pages = result.get("pages", [])
                     job.result_count = result["result_count"]
                 else:
-                    await run_in_threadpool(convert, item.path, output, item.info, job.target, caps)
+                    generated = await run_in_threadpool(
+                        convert, item.path, output, item.info, job.target, caps
+                    )
+                    if generated is not None:
+                        output = generated
                 job.result = output
                 stem = Path(item.name).stem
                 for suffix in ("tar.gz", "tar.bz2", "tar.xz"):
@@ -326,8 +386,23 @@ def create_app() -> FastAPI:
                 job.filename = (
                     "images_merged.pdf"
                     if job.kind == "images_to_pdf"
-                    else stem + ("_pages" + output.suffix if worker_spec else "_converted." + job.target)
+                    else stem
+                    + (
+                        "_pages" + output.suffix
+                        if worker_spec and worker_spec["mode"] == "export"
+                        else "_converted" + (output.suffix if worker_spec else "." + job.target)
+                    )
                 )
+                if job.target == "original":
+                    suffix = "." + item.info.format
+                    job.filename = (
+                        item.name[: -len(suffix)]
+                        if item.name.lower().endswith(suffix)
+                        else stem + "_decompressed.bin"
+                    )
+                    job.filename = job.filename or "decompressed.bin"
+                elif job.target in {"gz", "bz2", "xz"}:
+                    job.filename = item.name + "." + job.target
                 job.size = output.stat().st_size
                 job.status = "completed"
         except Exception as exc:
@@ -339,7 +414,7 @@ def create_app() -> FastAPI:
             shutil.rmtree(work, ignore_errors=True)
         finally:
             if reserved:
-                reserved_bytes -= 512 * config.MIB
+                reserved_bytes -= reservation
             expires = time.time() + config.TTL
             for file_id in job.file_ids or [item.id]:
                 source = uploads.get(file_id)
@@ -354,7 +429,36 @@ def create_app() -> FastAPI:
         if body.target not in item.info.targets:
             raise HTTPException(422, "不支持此转换目标，请选择上传结果中提供的格式")
         spec = None
-        if item.info.format == "pdf" and body.target in TARGETS:
+        fields = body.model_fields_set - {"target"}
+        if item.info.category == "video" and body.target in {"gif", "webp"}:
+            if fields - {"start", "duration", "fps", "width"}:
+                raise HTTPException(422, "视频转动画仅支持 start、duration、fps、width 参数")
+            spec = {
+                "mode": "media",
+                "source": str(item.path),
+                "format": item.info.format,
+                "target": body.target,
+                "caps": caps,
+                "options": body.model_dump(include={"start", "duration", "fps", "width"}),
+            }
+        elif item.info.format in TABLE_FORMATS and body.target in TABLE_FORMATS:
+            if fields - {"sheets", "formula_mode", "bundle"}:
+                raise HTTPException(422, "表格转换仅支持 sheets、formula_mode、bundle 参数")
+            try:
+                chosen = choose_sheets(item.info.sheets or [], body.sheets)
+            except ConversionError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            if body.bundle == "workbook" and body.target != "json":
+                raise HTTPException(422, "workbook 打包方式仅适用于 JSON 输出")
+            spec = {
+                "mode": "table",
+                "sheets": chosen,
+                "formula_mode": body.formula_mode,
+                "bundle": body.bundle,
+            }
+        elif item.info.format == "pdf" and body.target in TARGETS:
+            if fields - {"pages", "dpi", "quality"}:
+                raise HTTPException(422, "PDF 转图片仅支持 pages、dpi、quality 参数")
             chosen = await run_in_threadpool(validate_export, item.path, body.pages, body.dpi)
             spec = {
                 "mode": "export",
@@ -364,8 +468,27 @@ def create_app() -> FastAPI:
                 "quality": body.quality,
                 "target": body.target,
             }
-        elif body.model_fields_set - {"target"}:
-            raise HTTPException(422, "页码和清晰度参数仅适用于 PDF 转图片")
+        elif fields:
+            raise HTTPException(422, "这些参数仅适用于表格转换、PDF 转图片或视频转动画")
+        elif (item.info.format in {"gif", "webp"} and body.target in {"gif", "webp", "mp4"}) or (
+            item.info.format == "tiff" and body.target == "pdf"
+        ):
+            spec = {
+                "mode": "media",
+                "source": str(item.path),
+                "format": item.info.format,
+                "target": body.target,
+                "caps": caps,
+            }
+        if spec is None and (
+            body.target in {"gz", "bz2", "xz", "original", "7z"} or item.info.format in {"7z", "rar"}
+        ):
+            spec = {
+                "mode": "archive",
+                "source": str(item.path),
+                "format": item.info.format,
+                "target": body.target,
+            }
         item = get_upload(file_id)
         if item.active:
             raise HTTPException(409, "此文件已有正在运行的转换任务")

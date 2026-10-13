@@ -83,7 +83,7 @@ def test_text_docx_html_pdf(client):
     txt_data, _ = convert(client, doc_item, "txt")
     assert "你好，格式转换。" in txt_data.decode()
     pdf_item = upload(client, "notes.pdf", pdf_data)
-    assert pdf_item["targets"] == ["txt", "png", "jpg", "webp"]
+    assert pdf_item["targets"] == ["txt", "png", "jpg", "webp", "gz", "bz2", "xz"]
     pdf_text, _ = convert(client, pdf_item, "txt")
     assert b"Hello converter" in pdf_text
 
@@ -173,7 +173,9 @@ def test_audio_real_reencoding(client, tmp_path):
         audio.writeframes(b"\x00\x00" * 16000)
     item = upload(client, "sample.wav", stream.getvalue())
     assert item["category"] == "audio"
-    for target in item["targets"]:
+    for target in capabilities()["audio"]:
+        if target == "wav":
+            continue
         data, _ = convert(client, item, target)
         assert data and data != stream.getvalue()
         other = upload(client, "result." + target, data)
@@ -208,9 +210,18 @@ def test_video_reencoding_and_audio_extraction(client, tmp_path):
     item = upload(client, "video.mp4", source.read_bytes())
     assert item["category"] == "video"
     for target in item["targets"]:
-        data, _ = convert(client, item, target)
+        data, job = convert(client, item, target)
         new_item = upload(client, "result." + target, data)
-        assert new_item["category"] == ("video" if target in capabilities()["video"] else "audio")
+        assert new_item["category"] == (
+            "archive"
+            if target in {"gz", "bz2", "xz"}
+            else "image"
+            if target in {"gif", "webp"}
+            else "video"
+            if target in capabilities()["video"]
+            else "audio"
+        )
+        assert client.delete(f"/api/jobs/{job['id']}").status_code == 204
 
 
 def test_media_container_detection_ignores_wrong_suffix(client):

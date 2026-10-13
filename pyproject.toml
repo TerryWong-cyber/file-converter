@@ -19,6 +19,9 @@ dependencies = [
     "cairosvg>=2.7,<3",
     "mammoth>=1.9,<2",
     "markdownify>=1.2,<2",
+    "openpyxl>=3.1,<4",
+    "py7zr>=1.1.4,<2",
+    "rarfile>=4.2,<5",
 ]
 
 [dependency-groups]

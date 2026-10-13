@@ -106,7 +106,7 @@ def render_svg(source: Path, output: Path | None = None, target: str = "png") ->
         raise ConversionError("无法读取 SVG，请检查尺寸、XML 内容及资源引用") from exc
 
 
-ARCHIVES = {"zip", "tar", "tar.gz", "tar.bz2", "tar.xz"}
+ARCHIVES = {"zip", "7z", "tar", "tar.gz", "tar.bz2", "tar.xz"}
 MEDIA_EXT = {"mp4", "mov", "mkv", "avi", "webm", "mp3", "wav", "flac", "aac", "m4a", "ogg"}
 OFFICE = {"doc", "docx", "odt", "rtf", "xls", "xlsx", "ods", "ppt", "pptx", "odp"}
 MAX_EXPANDED = 512 * MIB
@@ -124,6 +124,8 @@ class FileInfo:
     targets: list[str]
     warnings: list[str]
     page_count: int | None = None
+    frame_count: int | None = None
+    sheets: list[str] | None = None
 
 
 def command(
@@ -189,7 +191,17 @@ def capabilities() -> dict:
     }
     video = {"mp4": "libx264", "mov": "libx264", "mkv": "libx264", "webm": "libvpx-vp9"}
     return {
+        "rar": bool(
+            shutil.which("unrar")
+            or shutil.which("unar")
+            or shutil.which("7z")
+            or shutil.which("7zz")
+            or shutil.which("bsdtar")
+        ),
         "ffmpeg": ffmpeg,
+        "gif_mp4": bool(re.search(r"\blibx264\b", encoders)),
+        "animation": (["gif"] if re.search(r"\bgif\b", encoders) else [])
+        + (["webp"] if re.search(r"\blibwebp_anim\b", encoders) else []),
         "libreoffice": shutil.which("libreoffice") or shutil.which("soffice"),
         "audio": [fmt for fmt, codec in audio.items() if re.search(r"\b" + codec + r"\b", encoders)],
         "video": [
@@ -233,6 +245,48 @@ def safe_name(name: str) -> None:
 
 
 def inspect_file(path: Path, name: str, caps: dict) -> FileInfo:
+    from .archives import NOTES, STREAMS, isolated_inspect
+
+    with path.open("rb") as stream:
+        head = stream.read(8)
+    fmt = (
+        "7z"
+        if head.startswith(b"7z\xbc\xaf\x27\x1c")
+        else "rar"
+        if head.startswith(b"Rar!\x1a\x07")
+        else "gz"
+        if head.startswith(b"\x1f\x8b")
+        else "bz2"
+        if head.startswith(b"BZh")
+        else "xz"
+        if head.startswith(b"\xfd7zXZ\x00")
+        else None
+    )
+    if fmt:
+        if fmt == "rar" and not caps.get("rar"):
+            raise ConversionError("RAR 解码引擎未安装，请安装 unar、unrar 或支持 RAR 的 7-Zip")
+        isolated_inspect(path, fmt)
+        if fmt in {"7z", "rar"}:
+            return FileInfo(
+                "archive",
+                fmt,
+                [target for target in ("zip", "7z") if target != fmt] + list(STREAMS),
+                [NOTES, "GZ/BZ2/XZ 压缩整个源文件。"],
+            )
+        try:
+            with tarfile.open(path):
+                pass
+        except tarfile.ReadError:
+            return FileInfo(
+                "archive", fmt, ["original"], ["单文件压缩流：解压恢复完整字节，不展开目录；最多 512 MB。"]
+            )
+    info = _inspect_file(path, "input." + fmt if fmt else name, caps)
+    info.targets.extend(target for target in STREAMS if target not in info.targets)
+    info.warnings.append("GZ/BZ2/XZ 压缩整个源文件；与 TAR 打包格式不同。")
+    return info
+
+
+def _inspect_file(path: Path, name: str, caps: dict) -> FileInfo:
     ext = extension(name)
     with path.open("rb") as stream:
         head = stream.read(1024)
@@ -250,13 +304,29 @@ def inspect_file(path: Path, name: str, caps: dict) -> FileInfo:
             fmt = IMAGE_FORMATS.get(picture.format)
             if not fmt:
                 raise ConversionError("暂不支持此图片格式")
-            animated = getattr(picture, "n_frames", 1) > 1
+            frame_count = getattr(picture, "n_frames", 1)
+            animated = frame_count > 1
+            if fmt in {"gif", "webp", "tiff"}:
+                from .animated_media import frames
+
+                for _ in frames(picture):
+                    pass
+                picture.seek(0)
             picture.verify()
         if animated:
-            notes.append("多帧图片转换为其他格式时仅保留首帧。")
+            notes.append("GIF ↔ WebP 保留动画；TIFF 转 PDF 每帧一页；其他图片目标仅保留首帧。")
         notes.append("JPG / BMP 不支持透明度，透明区域将填充为白色。")
+        targets = image_targets(fmt)
+        if fmt == "gif" and caps.get("gif_mp4"):
+            targets.append("mp4")
+            notes.append("GIF 转 MP4 播放一轮，输出无音轨；MP4 不支持透明度。")
         return FileInfo(
-            "image", fmt, image_targets(fmt), notes + ["ICO 包含 16–256 像素七种尺寸，保持比例并透明补边。"]
+            "image",
+            fmt,
+            targets,
+            notes + ["ICO 包含 16–256 像素七种尺寸，保持比例并透明补边。"],
+            page_count=frame_count if fmt == "tiff" else None,
+            frame_count=frame_count,
         )
     except (Image.UnidentifiedImageError, OSError):
         pass
@@ -297,6 +367,10 @@ def inspect_file(path: Path, name: str, caps: dict) -> FileInfo:
                     b"application/vnd.oasis.opendocument.spreadsheet": "ods",
                     b"application/vnd.oasis.opendocument.presentation": "odp",
                 }.get(odf, office_fmt)
+        if office_fmt == "xlsx":
+            from .tabular import inspect_table
+
+            return inspect_table(path, "xlsx", caps)
         if office_fmt:
             return office_info(office_fmt, caps)
         return FileInfo(
@@ -326,7 +400,7 @@ def inspect_file(path: Path, name: str, caps: dict) -> FileInfo:
             else "tar"
         )
         return FileInfo(
-            "archive", fmt, sorted(ARCHIVES - {fmt}), ["重新打包全部文件；不支持加密压缩包和符号链接。"]
+            "archive", fmt, sorted(ARCHIVES - {fmt, "7z"}), ["重新打包全部文件；不支持加密压缩包和符号链接。"]
         )
     except tarfile.ReadError:
         pass
@@ -364,9 +438,17 @@ def inspect_file(path: Path, name: str, caps: dict) -> FileInfo:
             )
         if not fmt:
             raise ConversionError("暂不支持此音视频容器格式")
-        targets = (caps["video"] if video else []) + (caps["audio"] if audio else [])
+        targets = (caps["video"] + caps.get("animation", []) if video else []) + (
+            caps["audio"] if audio else []
+        )
         notes = ["音视频将重新编码。视频转音频仅保留音轨，视频输出仅保留首个视频和音频轨。"]
+        if video and caps.get("animation"):
+            notes.append("转 GIF/WebP 默认截取前 5 秒，12 FPS，最大宽度 480；不含音频。")
         return FileInfo("video" if video else "audio", fmt, [f for f in targets if f != fmt], notes)
+    if ext in {"csv", "tsv", "json"}:
+        from .tabular import inspect_table
+
+        return inspect_table(path, ext, caps)
     if ext in {"txt", "md", "html"}:
         if path.stat().st_size > 10 * MIB:
             raise ConversionError("文本类文档最多支持 10 MB")
@@ -388,6 +470,8 @@ def inspect_file(path: Path, name: str, caps: dict) -> FileInfo:
                 "仅支持 UTF-8 文本；TXT 输出提取文字。PDF 在 LibreOffice 可用时保留结构，否则使用文字排版。",
             ],
         )
+    if ext not in set(image_inputs()) | MEDIA_EXT | OFFICE | ARCHIVES | {"rar", "gz", "bz2", "xz", "pdf"}:
+        return FileInfo("archive", "file", [], ["此文件仅支持 GZ/BZ2/XZ 单文件压缩。"])
     raise ConversionError("暂不支持此文件类型；请查看支持格式列表")
 
 
@@ -443,9 +527,34 @@ def document_text(source: Path, fmt: str) -> str:
     return text
 
 
-def convert(source: Path, output: Path, info: FileInfo, target: str, caps: dict) -> None:
+def convert(source: Path, output: Path, info: FileInfo, target: str, caps: dict) -> Path | None:
     if target not in info.targets:
         raise ConversionError("不支持此转换目标")
+    if target in {"gz", "bz2", "xz", "original", "7z"} or info.format in {"7z", "rar"}:
+        from .archives import run
+
+        run({"source": str(source), "format": info.format, "target": target}, output.parent)
+        generated = output.parent / ("result.bin" if target == "original" else "result." + target)
+        if generated != output:
+            generated.replace(output)
+        return output
+    if (
+        (info.format in {"gif", "webp"} and target in {"gif", "webp", "mp4"})
+        or (info.format == "tiff" and target == "pdf")
+        or (info.category == "video" and target in {"gif", "webp"})
+    ):
+        from .animated_media import run
+
+        run({"source": str(source), "format": info.format, "target": target, "caps": caps}, output.parent)
+        generated = output.parent / ("result." + target)
+        if generated != output:
+            generated.replace(output)
+        return
+    if info.format in {"csv", "tsv", "json", "xlsx"} and target in {"csv", "tsv", "json", "xlsx"}:
+        from .tabular import convert_table
+
+        result = convert_table(source, output, info.format, target)
+        return output.parent / result["output"]
     if info.category == "image":
         if info.format == "svg":
             render_svg(source, output, target)

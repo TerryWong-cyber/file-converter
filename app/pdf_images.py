@@ -71,7 +71,8 @@ def validate_export(source: Path, pages: str, dpi: int) -> list[int]:
 def run_worker(work: Path, specification: dict) -> dict:
     spec = work / "spec.json"
     spec.write_text(json.dumps(specification), encoding="utf-8")
-    result = command([sys.executable, "-m", "app.pdf_images", str(spec)], allow_failure=True)
+    module = "app.archives" if specification["mode"] == "archive" else "app.pdf_images"
+    result = command([sys.executable, "-m", module, str(spec)], allow_failure=True)
     if result.returncode:
         error = work / "error.json"
         if error.exists():
@@ -164,7 +165,12 @@ def main() -> None:
     work = spec_path.parent
     try:
         spec = json.loads(spec_path.read_text(encoding="utf-8"))
-        result = render_pdf(spec, work) if spec["mode"] == "export" else merge_images(spec, work)
+        if spec["mode"] == "media":
+            from .animated_media import run
+
+            result = run(spec, work)
+        else:
+            result = render_pdf(spec, work) if spec["mode"] == "export" else merge_images(spec, work)
         (work / "result.json").write_text(json.dumps(result), encoding="utf-8")
     except Exception as exc:
         message = str(exc) if isinstance(exc, ConversionError) else "无法处理 PDF 或图片，请检查文件完整性"
