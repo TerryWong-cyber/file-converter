@@ -23,6 +23,8 @@ dependencies = [
     "py7zr>=1.1.4,<2",
     "rarfile>=4.2,<5",
     "defusedxml>=0.7,<1",
+    "mcp>=1.30,<2",
+    "httpx>=0.28,<1",
 ]
 
 [dependency-groups]

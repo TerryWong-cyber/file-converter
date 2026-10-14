@@ -6,6 +6,10 @@ services:
     environment:
       CONVERTER_DATA_DIR: /app/data
       CONVERTER_CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+      CONVERTER_MCP_TOKEN: ${CONVERTER_MCP_TOKEN:-}
+      CONVERTER_PUBLIC_BASE_URL: ${CONVERTER_PUBLIC_BASE_URL:-http://127.0.0.1:8000}
+      CONVERTER_MCP_ALLOWED_HOSTS: ${CONVERTER_MCP_ALLOWED_HOSTS:-127.0.0.1:*,localhost:*,[::1]:*}
+      CONVERTER_MCP_ALLOWED_ORIGINS: ${CONVERTER_MCP_ALLOWED_ORIGINS:-http://127.0.0.1:*,http://localhost:*,http://[::1]:*}
     tmpfs:
       - /app/data:uid=1000,gid=1000,size=3g
       - /tmp:size=1g

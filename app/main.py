@@ -14,7 +14,6 @@ from typing import Annotated, Literal
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from . import config
@@ -32,7 +31,9 @@ from .converters import (
     inspect_file,
 )
 from .image_processing import ImageRequest, dimensions, metadata
+from .mcp_server import MCPAccessMiddleware, create_mcp_server
 from .pdf_images import MAX_IMAGES, MAX_PAGES, TARGETS, run_worker, validate_export
+from .requests import ConvertRequest, MergeRequest, PackRequest
 from .tabular import FORMATS as TABLE_FORMATS
 from .tabular import MAX_CELLS, MAX_COLUMNS, MAX_ROWS, MAX_SHEETS, choose_sheets, convert_table
 from .video_processing import RESOLUTIONS, VideoRequest
@@ -74,34 +75,6 @@ class Job:
     finished_at: float | None = None
     duration_seconds: float | None = None
     source_files: list[dict[str, str]] = field(default_factory=list)
-
-
-class ConvertRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    target: str = Field(min_length=1, max_length=12)
-    pages: str = Field(default="", max_length=1000)
-    dpi: int = Field(default=150, ge=72, le=300, strict=True)
-    quality: int = Field(default=90, ge=50, le=100, strict=True)
-    start: float = Field(default=0, ge=0, le=86400, allow_inf_nan=False)
-    duration: float = Field(default=5, ge=0.1, le=30, allow_inf_nan=False)
-    fps: int = Field(default=12, ge=1, le=30, strict=True)
-    width: int = Field(default=480, ge=16, le=1280, strict=True)
-    sheets: list[str] | None = Field(default=None, min_length=1, max_length=MAX_SHEETS)
-    formula_mode: Literal["values", "formulas"] = "values"
-    bundle: Literal["zip", "workbook"] = "zip"
-
-
-class PackRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    file_ids: list[str] = Field(min_length=1, max_length=10)
-    target: Literal["zip", "7z", "tar", "tar.gz", "tar.bz2", "tar.xz"] = "zip"
-
-
-class MergeRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    file_ids: list[str] = Field(min_length=1, max_length=MAX_IMAGES)
-    layout: Literal["original", "a4"] = "original"
-    dpi: int = Field(default=150, ge=72, le=300, strict=True)
 
 
 def public_file(item: Upload) -> dict:
@@ -175,11 +148,14 @@ def create_app() -> FastAPI:
                 shutil.rmtree(path, ignore_errors=True)
         caps.update(await run_in_threadpool(capabilities))
         cleaner = asyncio.create_task(cleanup())
-        yield
-        cleaner.cancel()
-        await asyncio.gather(cleaner, return_exceptions=True)
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            async with mcp.session_manager.run():
+                yield
+        finally:
+            cleaner.cancel()
+            await asyncio.gather(cleaner, return_exceptions=True)
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     api = FastAPI(title="File Converter", version="0.1.0", lifespan=lifespan)
     api.add_middleware(BodyLimitMiddleware)
@@ -329,6 +305,10 @@ def create_app() -> FastAPI:
                 remove(item)
             raise HTTPException(404, "文件不存在或已过期，请重新上传")
         return item
+
+    @api.get("/api/files/{file_id}")
+    async def file_info(file_id: str):
+        return public_file(get_upload(file_id))
 
     @api.post("/api/files", status_code=201)
     async def upload(
@@ -779,6 +759,9 @@ def create_app() -> FastAPI:
             raise HTTPException(409, "转换过程中无法删除，请在任务完成后重试")
         remove(item)
 
+    mcp = create_mcp_server(api)
+    api.state.mcp = mcp
+    api.mount("/mcp", MCPAccessMiddleware(mcp.streamable_http_app(), config.MCP_TOKEN))
     return api
 
 
