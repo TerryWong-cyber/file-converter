@@ -13,7 +13,7 @@ from typing import Annotated, Literal
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -31,6 +31,7 @@ from .converters import (
     image_inputs,
     inspect_file,
 )
+from .image_processing import ImageRequest, dimensions, metadata
 from .pdf_images import MAX_IMAGES, MAX_PAGES, TARGETS, run_worker, validate_export
 from .tabular import FORMATS as TABLE_FORMATS
 from .tabular import MAX_CELLS, MAX_COLUMNS, MAX_ROWS, MAX_SHEETS, choose_sheets, convert_table
@@ -47,6 +48,8 @@ class Upload:
     info: FileInfo
     expires: float
     active: bool = False
+    inspection_error: str | None = None
+    image_edit: dict | None = None
 
 
 @dataclass
@@ -102,6 +105,8 @@ class MergeRequest(BaseModel):
 def public_file(item: Upload) -> dict:
     return {
         "id": item.id,
+        "inspection_error": item.inspection_error,
+        "image_edit": item.image_edit,
         "name": item.name,
         "size": item.size,
         **asdict(item.info),
@@ -317,7 +322,7 @@ def create_app() -> FastAPI:
 
     @api.post("/api/files", status_code=201)
     async def upload(
-        file: Annotated[UploadFile, File()], purpose: Literal["convert", "compress"] = "convert"
+        file: Annotated[UploadFile, File()], purpose: Literal["convert", "compress", "auto"] = "convert"
     ):
         nonlocal pending_uploads
         if len(uploads) + pending_uploads >= config.MAX_FILES:
@@ -341,20 +346,37 @@ def create_app() -> FastAPI:
                     if disk_usage() + reserved_bytes + len(chunk) > config.DISK_LIMIT:
                         raise HTTPException(507, "本地临时存储空间不足，请删除文件后重试")
                     out.write(chunk)
-            if not size and purpose != "compress":
+            if not size and purpose == "convert":
                 raise HTTPException(422, "请上传非空文件")
-            info = (
-                FileInfo("archive", ext or "file", ["gz", "bz2", "xz"], ["原样打包文件，不解析文件内容。"])
-                if purpose == "compress"
-                else await run_in_threadpool(inspect_file, source, name, caps)
-            )
+            inspection_error = None
+            raw_info = FileInfo("archive", ext or "file", ["gz", "bz2", "xz"], ["原样打包文件，不解析文件内容。"])
+            if purpose == "compress":
+                info = raw_info
+            else:
+                try:
+                    if not size:
+                        raise ConversionError("空文件仅支持原样压缩")
+                    info = await run_in_threadpool(inspect_file, source, name, caps)
+                    if purpose == "auto" and size > config.LIMITS[info.category]:
+                        raise ConversionError("文件超过此类别的转换大小限制，仅支持原样压缩")
+                except Exception as exc:
+                    if purpose != "auto":
+                        raise
+                    inspection_error = str(exc) if isinstance(exc, ConversionError) else "无法识别可转换的内容"
+                    info = raw_info
             if size > config.LIMITS[info.category]:
                 raise HTTPException(
                     413, f"此类别文件最多支持 {config.LIMITS[info.category] // config.MIB} MB"
                 )
+            if purpose == "auto" and size <= config.LIMITS["archive"]:
+                info.targets.extend(target for target in ("gz", "bz2", "xz") if target not in info.targets)
             if not info.targets:
                 raise HTTPException(422, "当前环境没有可用的转换目标")
-            item = Upload(file_id, name, size, source, info, time.time() + config.TTL)
+            item = Upload(
+                file_id, name, size, source, info, time.time() + config.TTL,
+                inspection_error=inspection_error,
+            )
+            item.image_edit = await run_in_threadpool(metadata, source, info.category, info.format)
             uploads[file_id] = item
             return public_file(item)
         except (HTTPException, ConversionError):
@@ -443,6 +465,8 @@ def create_app() -> FastAPI:
                 )
                 if job.kind == "pack_archive":
                     job.filename = "files_compressed." + job.target
+                elif job.kind == "image_process":
+                    job.filename = stem + "_processed." + job.target
                 elif job.target == "original":
                     suffix = "." + item.info.format
                     job.filename = (
@@ -563,11 +587,57 @@ def create_app() -> FastAPI:
         task.add_done_callback(tasks.discard)
         return public_job(job)
 
+    @api.get("/api/files/{file_id}/image-preview")
+    async def image_preview(file_id: str):
+        item = get_upload(file_id)
+        if not item.image_edit:
+            raise HTTPException(422, "仅支持单帧位图预览")
+        if item.active:
+            raise HTTPException(409, "此文件已有正在运行的任务")
+        item.active = True
+        work = item.path.parent / uuid.uuid4().hex
+        work.mkdir()
+        try:
+            async with semaphore:
+                result = await run_in_threadpool(run_worker, work, {
+                    "mode": "image_process", "preview": True, "source": str(item.path),
+                })
+                return Response((work / result["output"]).read_bytes(), media_type="image/png",
+                                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+            item.active = False
+            item.expires = time.time() + config.TTL
+
+    @api.post("/api/files/{file_id}/image-process", status_code=202)
+    async def process_image(file_id: str, body: ImageRequest):
+        item = get_upload(file_id)
+        if not item.image_edit or body.target not in item.image_edit["targets"]:
+            raise HTTPException(422, "仅支持单帧位图和当前可用的图片输出格式")
+        dimensions((item.image_edit["width"], item.image_edit["height"]), body)
+        if item.active:
+            raise HTTPException(409, "此文件已有正在运行的任务")
+        if sum(j.status in {"queued", "converting"} for j in jobs.values()) >= 16:
+            raise HTTPException(429, "处理队列已满，请稍后重试")
+        if sum(item.id in (j.file_ids or [j.file_id]) for j in jobs.values()) >= 10:
+            raise HTTPException(429, "此文件已达 10 个任务上限，请删除旧结果或重新上传")
+        item.active = True
+        job = Job(uuid.uuid4().hex, file_id, body.target, kind="image_process",
+                  source_files=[{"name": item.name, "format": item.info.format}])
+        jobs[job.id] = job
+        spec = {"mode": "image_process", "source": str(item.path), "options": body.model_dump()}
+        task = asyncio.create_task(run_job(job, item, spec))
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        return public_job(job)
+
     @api.post("/api/archives/pack", status_code=202)
     async def pack(body: PackRequest):
         if len(set(body.file_ids)) != len(body.file_ids):
             raise HTTPException(422, "打包列表不能包含重复文件")
         sources = [get_upload(file_id) for file_id in body.file_ids]
+        if any(source.size > config.LIMITS["archive"] for source in sources):
+            raise HTTPException(413, "所选文件超过压缩单文件大小限制")
         if sum(source.size for source in sources) > 512 * config.MIB:
             raise HTTPException(413, "待打包文件总大小不能超过 512 MB")
         if any(source.active for source in sources):

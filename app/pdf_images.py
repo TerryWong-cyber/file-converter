@@ -173,7 +173,11 @@ def main() -> None:
     work = spec_path.parent
     try:
         spec = json.loads(spec_path.read_text(encoding="utf-8"))
-        if spec["mode"] == "media":
+        if spec["mode"] == "image_process":
+            from .image_processing import run
+
+            result = run(spec, work)
+        elif spec["mode"] == "media":
             from .animated_media import run
 
             result = run(spec, work)
