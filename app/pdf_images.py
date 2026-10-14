@@ -75,7 +75,7 @@ def run_worker(work: Path, specification: dict) -> dict:
     result = command(
         [sys.executable, "-m", module, str(spec)],
         allow_failure=True,
-        kill_group=specification["mode"] == "archive",
+        kill_group=specification["mode"] in {"archive", "video_process"},
     )
     if result.returncode:
         error = work / "error.json"
@@ -84,6 +84,8 @@ def run_worker(work: Path, specification: dict) -> dict:
         raise ConversionError(
             "压缩包处理失败，请检查文件或转换引擎"
             if specification["mode"] == "archive"
+            else "视频处理失败，请检查片段时间或视频编码"
+            if specification["mode"] == "video_process"
             else "PDF 图片处理失败，请检查文件完整性或降低清晰度"
         )
     return json.loads((work / "result.json").read_text(encoding="utf-8"))
@@ -173,7 +175,11 @@ def main() -> None:
     work = spec_path.parent
     try:
         spec = json.loads(spec_path.read_text(encoding="utf-8"))
-        if spec["mode"] == "image_process":
+        if spec["mode"] == "video_process":
+            from .video_processing import run
+
+            result = run(spec, work)
+        elif spec["mode"] == "image_process":
             from .image_processing import run
 
             result = run(spec, work)
@@ -185,7 +191,7 @@ def main() -> None:
             result = render_pdf(spec, work) if spec["mode"] == "export" else merge_images(spec, work)
         (work / "result.json").write_text(json.dumps(result), encoding="utf-8")
     except Exception as exc:
-        message = str(exc) if isinstance(exc, ConversionError) else "无法处理 PDF 或图片，请检查文件完整性"
+        message = str(exc) if isinstance(exc, ConversionError) else "无法处理文件，请检查文件完整性"
         (work / "error.json").write_text(json.dumps({"error": message}), encoding="utf-8")
         raise SystemExit(1) from exc
 

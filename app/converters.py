@@ -131,6 +131,7 @@ class FileInfo:
     chapter_count: int | None = None
     has_cover: bool | None = None
     cue_count: int | None = None
+    video_edit: dict | None = None
 
 
 def command(
@@ -501,7 +502,12 @@ def _inspect_file(path: Path, name: str, caps: dict) -> FileInfo:
         notes = ["音视频将重新编码。视频转音频仅保留音轨，视频输出仅保留首个视频和音频轨。"]
         if video and caps.get("animation"):
             notes.append("转 GIF/WebP 默认截取前 5 秒，12 FPS，最大宽度 480；不含音频。")
-        return FileInfo("video" if video else "audio", fmt, [f for f in targets if f != fmt], notes)
+        from .video_processing import probe_metadata
+
+        return FileInfo(
+            "video" if video else "audio", fmt, [f for f in targets if f != fmt], notes,
+            video_edit=probe_metadata(probe, caps, fmt) if video else None,
+        )
     if ext in {"csv", "tsv", "json"}:
         from .tabular import inspect_table
 

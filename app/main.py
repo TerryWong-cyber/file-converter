@@ -35,6 +35,8 @@ from .image_processing import ImageRequest, dimensions, metadata
 from .pdf_images import MAX_IMAGES, MAX_PAGES, TARGETS, run_worker, validate_export
 from .tabular import FORMATS as TABLE_FORMATS
 from .tabular import MAX_CELLS, MAX_COLUMNS, MAX_ROWS, MAX_SHEETS, choose_sheets, convert_table
+from .video_processing import RESOLUTIONS, VideoRequest
+from .video_processing import validate as validate_video
 
 logger = logging.getLogger(__name__)
 
@@ -296,6 +298,14 @@ def create_app() -> FastAPI:
                 "max_frames": MAX_FRAMES,
                 "max_total_pixels": MAX_TOTAL_PIXELS,
             },
+            "video_processing": {
+                "video_targets": caps.get("video", []),
+                "resolutions": list(RESOLUTIONS),
+                "presets": ["quality", "balanced", "small"],
+                "default_resolution": "720p",
+                "default_preset": "balanced",
+                "max_time": 86400,
+            },
             "pdf_images": {
                 "targets": list(TARGETS),
                 "dpi_min": 72,
@@ -467,6 +477,8 @@ def create_app() -> FastAPI:
                     job.filename = "files_compressed." + job.target
                 elif job.kind == "image_process":
                     job.filename = stem + "_processed." + job.target
+                elif job.kind in {"video_process", "audio_extract"}:
+                    job.filename = stem + ("_audio." if job.kind == "audio_extract" else "_processed.") + job.target
                 elif job.target == "original":
                     suffix = "." + item.info.format
                     job.filename = (
@@ -582,6 +594,31 @@ def create_app() -> FastAPI:
             source_files=[{"name": item.name, "format": item.info.format}],
         )
         jobs[job.id] = job
+        task = asyncio.create_task(run_job(job, item, spec))
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        return public_job(job)
+
+    @api.post("/api/files/{file_id}/video-process", status_code=202)
+    async def process_video(file_id: str, body: VideoRequest):
+        item = get_upload(file_id)
+        meta = item.info.video_edit
+        if item.info.category != "video" or not meta or not caps.get("ffmpeg"):
+            raise HTTPException(422, "仅支持当前引擎可读取的视频文件")
+        target = validate_video(body, meta, caps, item.info.format)
+        if item.active:
+            raise HTTPException(409, "此文件已有正在运行的任务")
+        if sum(j.status in {"queued", "converting"} for j in jobs.values()) >= 16:
+            raise HTTPException(429, "处理队列已满，请稍后重试")
+        if sum(item.id in (j.file_ids or [j.file_id]) for j in jobs.values()) >= 10:
+            raise HTTPException(429, "此文件已达 10 个任务上限，请删除旧结果或重新上传")
+        item.active = True
+        job = Job(uuid.uuid4().hex, file_id, target,
+                  kind="audio_extract" if body.mode == "audio" else "video_process",
+                  source_files=[{"name": item.name, "format": item.info.format}])
+        jobs[job.id] = job
+        spec = {"mode": "video_process", "source": str(item.path), "format": item.info.format,
+                "metadata": meta, "caps": caps, "options": body.model_dump(exclude_unset=True)}
         task = asyncio.create_task(run_job(job, item, spec))
         tasks.add(task)
         task.add_done_callback(tasks.discard)
