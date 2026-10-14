@@ -5,6 +5,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import tarfile
@@ -12,6 +13,7 @@ import tempfile
 import time
 import warnings
 import zipfile
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -126,31 +128,48 @@ class FileInfo:
     page_count: int | None = None
     frame_count: int | None = None
     sheets: list[str] | None = None
+    chapter_count: int | None = None
+    has_cover: bool | None = None
+    cue_count: int | None = None
 
 
 def command(
-    args: list[str], timeout: int = TIMEOUT, allow_failure: bool = False, output_limit: Path | None = None
+    args: list[str],
+    timeout: int = TIMEOUT,
+    allow_failure: bool = False,
+    output_limit: Path | None = None,
+    cwd: Path | None = None,
+    kill_group: bool = False,
 ) -> subprocess.CompletedProcess:
-    if output_limit is None:
+    if output_limit is None and not kill_group:
         try:
-            result = subprocess.run(args, capture_output=True, timeout=timeout, check=False)
+            result = subprocess.run(args, capture_output=True, timeout=timeout, check=False, cwd=cwd)
         except subprocess.TimeoutExpired as exc:
             raise ConversionError("处理超时，请缩短文件或减小文件大小") from exc
     else:
         with (
             tempfile.TemporaryFile() as stdout,
             tempfile.TemporaryFile() as stderr,
-            subprocess.Popen(args, stdout=stdout, stderr=stderr) as process,
+            subprocess.Popen(
+                args, stdout=stdout, stderr=stderr, cwd=cwd, start_new_session=kill_group
+            ) as process,
         ):
             deadline = time.monotonic() + timeout
             try:
                 while process.poll() is None:
                     if time.monotonic() > deadline:
                         raise ConversionError("处理超时，请缩短文件或减小文件大小")
-                    if output_limit.exists() and output_limit.stat().st_size > MAX_EXPANDED:
+                    if (
+                        output_limit is not None
+                        and output_limit.exists()
+                        and output_limit.stat().st_size > MAX_EXPANDED
+                    ):
                         raise ConversionError("转换结果超过 512 MB 限制")
                     time.sleep(0.05)
             finally:
+                if kill_group and hasattr(os, "killpg"):
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
                 if process.poll() is None:
                     process.kill()
                     process.wait()
@@ -168,6 +187,24 @@ def ffmpeg_path() -> str | None:
     try:
         return os.getenv("CONVERTER_FFMPEG") or shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
     except (RuntimeError, OSError):
+        return None
+
+
+def rar_encoder_path() -> str | None:
+    candidate = os.getenv("CONVERTER_RAR") or shutil.which("rar")
+    if not candidate:
+        return None
+    resolved = shutil.which(candidate)
+    if not resolved:
+        return None
+    try:
+        probe = command([resolved, "-cfg-", "-?"], timeout=10, allow_failure=True)
+        banner = (probe.stdout + probe.stderr).decode(errors="replace")
+        match = re.search(r"(?m)^RAR\s+(\d+)\.", banner)
+        return (
+            str(Path(resolved).resolve()) if probe.returncode == 0 and match and int(match[1]) >= 5 else None
+        )
+    except (OSError, ConversionError):
         return None
 
 
@@ -191,6 +228,7 @@ def capabilities() -> dict:
     }
     video = {"mp4": "libx264", "mov": "libx264", "mkv": "libx264", "webm": "libvpx-vp9"}
     return {
+        "rar_encoder": rar_encoder_path(),
         "rar": bool(
             shutil.which("unrar")
             or shutil.which("unar")
@@ -270,7 +308,9 @@ def inspect_file(path: Path, name: str, caps: dict) -> FileInfo:
             return FileInfo(
                 "archive",
                 fmt,
-                [target for target in ("zip", "7z") if target != fmt] + list(STREAMS),
+                [target for target in ("zip", "7z") if target != fmt]
+                + (["rar"] if fmt == "7z" and caps.get("rar_encoder") else [])
+                + list(STREAMS),
                 [NOTES, "GZ/BZ2/XZ 压缩整个源文件。"],
             )
         try:
@@ -281,6 +321,11 @@ def inspect_file(path: Path, name: str, caps: dict) -> FileInfo:
                 "archive", fmt, ["original"], ["单文件压缩流：解压恢复完整字节，不展开目录；最多 512 MB。"]
             )
     info = _inspect_file(path, "input." + fmt if fmt else name, caps)
+    if info.category == "archive" and info.format == "zip" and caps.get("rar_encoder"):
+        info.targets.append("rar")
+    if info.format in {"md", "html", "docx"}:
+        info.targets.append("epub")
+        info.warnings.append("EPUB 按 H1（无 H1 则 H2）分章，首章前的首张内嵌位图作为封面；生成章节目录。")
     info.targets.extend(target for target in STREAMS if target not in info.targets)
     info.warnings.append("GZ/BZ2/XZ 压缩整个源文件；与 TAR 打包格式不同。")
     return info
@@ -291,6 +336,10 @@ def _inspect_file(path: Path, name: str, caps: dict) -> FileInfo:
     with path.open("rb") as stream:
         head = stream.read(1024)
     notes: list[str] = []
+    if ext in {"srt", "vtt", "ass"} or head.lstrip(b"\xef\xbb\xbf").startswith(b"WEBVTT"):
+        from .other_worker import inspect
+
+        return inspect(path, "vtt" if head.lstrip(b"\xef\xbb\xbf").startswith(b"WEBVTT") else ext)
     svg_root = re.match(
         rb"^\s*(?:<\?xml[^>]*>\s*)?(?:<!--.*?-->\s*)*<(?:[A-Za-z_][\w.-]*:)?svg(?:\s|>)",
         head.lstrip(b"\xef\xbb\xbf"),
@@ -349,6 +398,10 @@ def _inspect_file(path: Path, name: str, caps: dict) -> FileInfo:
         )
     if zipfile.is_zipfile(path):
         validate_zip(path)
+        if ext == "epub":
+            from .other_worker import inspect
+
+            return inspect(path, "epub")
         with zipfile.ZipFile(path) as z:
             names = set(z.namelist())
             office_fmt = (
@@ -362,6 +415,10 @@ def _inspect_file(path: Path, name: str, caps: dict) -> FileInfo:
             )
             if "mimetype" in names:
                 odf = z.read("mimetype")
+                if odf.strip() == b"application/epub+zip":
+                    from .other_worker import inspect
+
+                    return inspect(path, "epub")
                 office_fmt = {
                     b"application/vnd.oasis.opendocument.text": "odt",
                     b"application/vnd.oasis.opendocument.spreadsheet": "ods",
@@ -470,6 +527,8 @@ def _inspect_file(path: Path, name: str, caps: dict) -> FileInfo:
                 "仅支持 UTF-8 文本；TXT 输出提取文字。PDF 在 LibreOffice 可用时保留结构，否则使用文字排版。",
             ],
         )
+    if ext == "epub":
+        raise ConversionError("文件不是有效 EPUB")
     if ext not in set(image_inputs()) | MEDIA_EXT | OFFICE | ARCHIVES | {"rar", "gz", "bz2", "xz", "pdf"}:
         return FileInfo("archive", "file", [], ["此文件仅支持 GZ/BZ2/XZ 单文件压缩。"])
     raise ConversionError("暂不支持此文件类型；请查看支持格式列表")
@@ -530,10 +589,26 @@ def document_text(source: Path, fmt: str) -> str:
 def convert(source: Path, output: Path, info: FileInfo, target: str, caps: dict) -> Path | None:
     if target not in info.targets:
         raise ConversionError("不支持此转换目标")
-    if target in {"gz", "bz2", "xz", "original", "7z"} or info.format in {"7z", "rar"}:
+    if info.format in {"epub", "srt", "vtt", "ass"} and target not in {"gz", "bz2", "xz"} or target == "epub":
+        from .other_worker import worker
+
+        result = worker(output.parent, {"source": str(source), "format": info.format, "target": target})
+        generated = output.parent / result["output"]
+        if generated != output:
+            generated.replace(output)
+        return output
+    if target in {"gz", "bz2", "xz", "original", "7z", "rar"} or info.format in {"7z", "rar"}:
         from .archives import run
 
-        run({"source": str(source), "format": info.format, "target": target}, output.parent)
+        run(
+            {
+                "source": str(source),
+                "format": info.format,
+                "target": target,
+                "rar_encoder": caps.get("rar_encoder"),
+            },
+            output.parent,
+        )
         generated = output.parent / ("result.bin" if target == "original" else "result." + target)
         if generated != output:
             generated.replace(output)

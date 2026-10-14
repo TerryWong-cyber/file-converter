@@ -36,6 +36,8 @@ npm run dev
 | 视频 | MP4、MOV、MKV、AVI、WebM | MP4、MOV、MKV、WebM、GIF/动态 WebP 片段；有音轨时可提取音频 | 500 MB |
 | 音频 | MP3、WAV、FLAC、AAC、M4A、OGG | MP3、WAV、FLAC、AAC、M4A、OGG | 100 MB |
 | 压缩包 | ZIP、7Z、RAR、TAR、TAR.GZ/TGZ、TAR.BZ2、TAR.XZ | ZIP ↔ 7Z；RAR → ZIP/7Z；原有 ZIP/TAR 互转 | 200 MB |
+| 电子书（其他文件） | EPUB 2/3；Markdown/HTML/DOCX | EPUB ↔ Markdown/HTML/DOCX；EPUB → PDF | EPUB 50 MB / 500 个文本章节 |
+| 字幕（其他文件） | UTF-8 SRT、VTT、ASS | SRT ↔ VTT；ASS → SRT/VTT | 10 MB / 100000 条 |
 | 单文件压缩 | 任意文件；独立 GZ/BZ2/XZ 压缩流 | GZ/BZ2/XZ 压缩；解压恢复原文件字节 | 未识别文件 200 MB；已识别文件沿用所属类别限额 |
 
 上传 API 返回的 `targets` 才是当前文件可用的目标。前端不构造任意转换矩阵；缺少引擎或编码器时移除相关目标，通常排除源格式；XLSX 支持同格式拆表导出。
@@ -188,7 +190,7 @@ PDF 导出沿用 `POST /api/files/{id}/convert`，例如：
 
 ## 7Z、RAR 与独立压缩流
 
-- ZIP ↔ 7Z、RAR → ZIP/7Z 保留文件内容、目录结构、中文文件名与空目录。不生成 RAR；不支持加密、分卷、符号链接、硬链接或特殊文件。
+- ZIP ↔ 7Z、RAR → ZIP/7Z 保留文件内容、目录结构、中文文件名与空目录。RAR 输出为可选引擎，见下文；不支持加密、分卷、符号链接、硬链接或特殊文件。
 - 7Z 使用 `py7zr`；RAR 使用 `rarfile` 和系统解码器（推荐 `unar`/`unrar`，或支持 RAR 的 `7z`/`7zz`）。Docker 安装 `unar`；macOS 可执行 `brew install unar`。缺少解码器时隐藏 RAR 输入能力并给出明确错误。
 - 任意文件可压缩为独立 GZ/BZ2/XZ，压缩整个原文件，下载名为 `原文件名.gz` 等；不添加 TAR 层。前端选择「压缩包」分类时文件选择器允许任意文件。已识别文件也提供单文件压缩目标；无专用转换器的文件仅提供三个压缩目标。
 - 独立 GZ/BZ2/XZ 上传后选择「原文件（解压）」，恢复完整字节，下载名移除最后一个压缩后缀。文件名与实际内容不符时使用 `_decompressed.bin`，不信任流内部的原始文件名。支持空文件压缩流。
@@ -204,3 +206,55 @@ PDF 导出沿用 `POST /api/files/{id}/convert`，例如：
 单文件压缩的目标为 `gz` / `bz2` / `xz`；独立流解压的目标为 `original`。这些操作只接受 `target`，额外转换参数返回 422。`/api/capabilities` 新增 `archive_options`，返回独立压缩目标、解压目标、RAR 引擎状态和展开限制。
 
 实现参考：[py7zr API](https://py7zr.readthedocs.io/en/latest/api.html)、[rarfile API](https://rarfile.readthedocs.io/api.html)。
+
+
+## EPUB 与字幕（其他文件）
+
+前端新增「其他文件」标签，提供 EPUB/SRT/VTT/ASS 上传入口。EPUB 展示章节数和封面状态；字幕转换前直接显示样式损失提示。Markdown/HTML/DOCX 保持在「文档」标签，上传后可选择 EPUB 目标。
+
+- EPUB 2/3 按 OPF spine 阅读顺序导出，识别 EPUB 3 nav 或 EPUB 2 NCX 目录、cover-image 或旧版 cover 元数据。内嵌位图转 data URI，在单个 Markdown/HTML/DOCX 中保留封面与图片；内部章节链接重写为唯一锚点。导出的 HTML/Markdown/DOCX 含章节标题和可点击目录。
+- Markdown/HTML/DOCX → EPUB 按 H1（没有 H1 则按 H2）分章，无标题时生成单章。首章之前的第一张内嵌位图作为封面；生成 EPUB 3 ZIP 包、书脊、导航目录、章节 XHTML 和图片资源。相对或外部图片不会从文件系统或网络读取，文档转 EPUB 时保留图片说明。
+- EPUB → PDF 使用 ReportLab 基础排版，不需要 LibreOffice；含位图封面、章节分页、目录页码链接和章节书签。复杂 CSS、固定版式、交互、字体、音视频和高级表格排版不保证保留。带 encryption.xml 的 DRM/字体混淆 EPUB 明确拒绝。
+- EPUB 最多 500 个文本章节，单个 XML/XHTML 最多 10 MB，展开大小沿用 512 MB / 2000 条限制；位图限制沿用文档内嵌图片的 100 张 / 单张 10 MB / 合计 25 MB / 1 亿像素限制。电子书和字幕的识别、转换运行在带超时的独立进程中。
+- 字幕保留整数毫秒起止时间、原始顺序、重叠区间和多行文本。ASS 的厘秒精度转换为毫秒；ASS 文本中的逗号保留，\N/\n 转为换行，\h 转为空格。输出重编号和 UTF-8 文本。
+- 字幕输出为纯文本：剥离 SRT/VTT 文字样式及 ASS override 标记；丢弃定位、特效、VTT cue settings、说话人标签、STYLE/REGION/NOTE 和 ASS Comment/绘图事件。时间格式无效、结束不晚于开始、无文本条目或非 UTF-8 输入明确拒绝。
+
+沿用 `POST /api/files/{id}/convert`，仅需传 `target`，例如 `{ "target": "epub" }`、`{ "target": "pdf" }` 或 `{ "target": "vtt" }`。不接受片段、页码等额外参数。上传结果新增 `chapter_count`、`has_cover`、`cue_count`，能力接口新增 `other_files`。
+
+格式参考：[W3C EPUB 3.3](https://www.w3.org/TR/epub-33/)、[W3C WebVTT](https://www.w3.org/TR/webvtt1/)。
+
+完成记录包含原文件名称和实际识别格式，支持「用原文件转换」并保留已有结果。任务接口返回 `source_files`、`created_at`、`started_at`、`finished_at` 与 `duration_seconds`；耗时从实际开始转换计起，不包含排队等待。前端以浏览器本地时区展示完成时间，旧后端未提供时间字段时不展示时间。升级后需重启后端；当前内存任务不会跨重启保留。
+
+
+## 可选 RAR 输出引擎
+
+ZIP / 7Z → RAR 使用部署方自行提供的官方 `rar` 命令行工具（RAR 5 或更新版本）。默认镜像不打包或下载官方工具及授权文件。未安装、路径不可执行、版本不符或探测失败时，前端不显示 RAR 目标，API 也拒绝该目标；已有 RAR → ZIP/7Z 的解码能力保持独立。
+
+1. 在部署环境安装适配操作系统和 CPU 架构的官方 RAR 工具，并确认其授权适用于实际使用场景。
+2. 设置 `CONVERTER_RAR=/absolute/path/to/rar`，或将工具放在服务进程的 PATH 中。显式配置无效时不会回退到其他程序。
+3. 重启 API。`GET /api/health` 和 `/api/capabilities` 的 `engines.rar_output` 应为 `true`；`archive_options.rar_output_sources` 返回 `["zip", "7z"]`。已上传文件请重新上传以更新其可用目标。
+4. 上传 ZIP/7Z，在现有格式下拉框选择 RAR，沿用 `{ "target": "rar" }` 的转换请求。
+
+任务使用普通压缩等级 `-m3`、32 MB 字典 `-md32m`、2 线程 `-mt2`、非实心压缩 `-s-`，忽略个人配置与 `RARINISWITCHES`。源条目先经过大小、路径、链接和目录冲突校验，再移入独立的受控目录；成员名不会作为命令行参数或列表文件解释。转换后检查文件清单并调用 `rar t` 校验 CRC。沿用 512 MB 输出、超时、队列限制，并为解包与输出预留 1 GB 工作空间；POSIX 部署的任务超时或退出时清理整个子进程组，包括官方 RAR 进程。空 ZIP/7Z 没有任何条目时拒绝 RAR 输出；含空目录的压缩包支持转换。高级选项、密码、分卷和自解压文件不对网页用户开放。
+
+Docker 可按需使用 [compose.rar.example.yaml](compose.rar.example.yaml) 覆盖文件：
+
+```bash
+# .env 中设置 CONVERTER_RAR_BUNDLE 为主机上官方 Linux RAR 包目录的绝对路径。
+# 目录中包含 rar 可执行文件和由部署方管理的授权文件；确保 converter 用户可读取/执行。
+docker compose --env-file .env -f compose.yaml -f compose.rar.example.yaml up -d --build
+```
+
+这会将整个目录只读挂载到 `/opt/rar`，而不将工具或密钥复制进镜像/仓库。请使用与容器匹配的 Linux 二进制，不能挂载 macOS 版本代替。公开网页服务的客户端授权和镜像分发范围须向供应商确认；试用许可不能作为长期部署授权。[官方下载](https://www.rarlab.com/download.htm)、[官方许可](https://www.rarlab.com/license.htm)。
+
+## 独立压缩工作区
+
+前端「压缩」标签包含「文件打包压缩」及「压缩包转换 / 解压」，普通格式转换菜单不再显示 GZ/BZ2/XZ。压缩上传保留原始字节，不解码文件内容，支持任意文件及空文件。
+
+- 多文件合成一个包：ZIP、7Z、TAR、TAR.GZ、TAR.BZ2、TAR.XZ。
+- 单文件压缩流：GZ、BZ2、XZ；多选时每个文件分别压缩，不合并为一个包。
+- 一次最多 10 个文件，默认每个文件 200 MB、合计 512 MB；同名文件自动添加编号，所有原始内容保持不变。子目录上传不在本版本范围内。
+- `POST /api/files?purpose=compress`：multipart 原样上传，适用压缩类别大小限额。
+- `POST /api/archives/pack`：JSON `{"file_ids":["id1","id2"],"target":"zip"}`，返回 202；使用现有任务状态和下载接口。文件名为 `files_compressed.<格式>`，来源列表、完成时间和耗时沿用任务字段。
+- 打包期间锁定全部输入，禁止重复提交或删除；完成或失败后释放。删除结果仅删除结果；删除源文件同时删除依赖它的打包结果。
+- 更新功能需重启后端；原进程中的临时任务不跨重启保存。

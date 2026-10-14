@@ -4,7 +4,14 @@ from pathlib import Path
 MIB = 1024 * 1024
 LIMITS = {
     category: int(os.getenv(f"CONVERTER_{category.upper()}_LIMIT_MB", str(default))) * MIB
-    for category, default in {"image": 25, "document": 50, "video": 500, "audio": 100, "archive": 200}.items()
+    for category, default in {
+        "image": 25,
+        "document": 50,
+        "video": 500,
+        "audio": 100,
+        "archive": 200,
+        "other": 50,
+    }.items()
 }
 DATA_DIR = Path(os.getenv("CONVERTER_DATA_DIR", "data")).resolve()
 TTL = int(os.getenv("CONVERTER_TTL_SECONDS", "3600"))

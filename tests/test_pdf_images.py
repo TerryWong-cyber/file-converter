@@ -146,6 +146,13 @@ def test_merge_order_aspect_ratio_white_background_and_source_copy(client, layou
     )
     assert job["file_ids"] == ids and job["kind"] == "images_to_pdf"
     assert job["filename"] == "images_merged.pdf"
+    assert job["source_files"] == [
+        {"name": "blue.png", "format": "png"},
+        {"name": "red.png", "format": "png"},
+        {"name": "transparent.png", "format": "png"},
+    ]
+    assert job["created_at"] <= job["started_at"] <= job["finished_at"]
+    assert job["duration_seconds"] >= 0
     reader = PdfReader(io.BytesIO(result))
     assert len(reader.pages) == 3
     if layout == "original":

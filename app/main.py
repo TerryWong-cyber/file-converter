@@ -65,6 +65,10 @@ class Job:
     size: int | None = None
     created: float = field(default_factory=time.time)
     expires: float | None = None
+    started_at: float | None = None
+    finished_at: float | None = None
+    duration_seconds: float | None = None
+    source_files: list[dict[str, str]] = field(default_factory=list)
 
 
 class ConvertRequest(BaseModel):
@@ -80,6 +84,12 @@ class ConvertRequest(BaseModel):
     sheets: list[str] | None = Field(default=None, min_length=1, max_length=MAX_SHEETS)
     formula_mode: Literal["values", "formulas"] = "values"
     bundle: Literal["zip", "workbook"] = "zip"
+
+
+class PackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    file_ids: list[str] = Field(min_length=1, max_length=10)
+    target: Literal["zip", "7z", "tar", "tar.gz", "tar.bz2", "tar.xz"] = "zip"
 
 
 class MergeRequest(BaseModel):
@@ -106,6 +116,11 @@ def public_job(item: Job) -> dict:
         "file_id": item.file_id,
         "file_ids": item.file_ids or [item.file_id],
         "kind": item.kind,
+        "source_files": item.source_files,
+        "created_at": item.created,
+        "started_at": item.started_at,
+        "finished_at": item.finished_at,
+        "duration_seconds": item.duration_seconds,
         "pages": item.pages,
         "result_count": item.result_count,
         "target": item.target,
@@ -182,6 +197,7 @@ def create_app() -> FastAPI:
                 "image": True,
                 "document_text": True,
                 "ffmpeg": bool(caps.get("ffmpeg")),
+                "rar_output": bool(caps.get("rar_encoder")),
                 "libreoffice": bool(caps.get("libreoffice")),
             },
         }
@@ -216,6 +232,12 @@ def create_app() -> FastAPI:
                     "formats": ["mp3", "wav", "flac", "aac", "m4a", "ogg"] if caps.get("ffmpeg") else [],
                 },
                 {
+                    "id": "other",
+                    "label": "其他文件",
+                    "max_size": config.LIMITS["other"],
+                    "formats": ["epub", "srt", "vtt", "ass"],
+                },
+                {
                     "id": "archive",
                     "label": "压缩包",
                     "max_size": config.LIMITS["archive"],
@@ -224,13 +246,29 @@ def create_app() -> FastAPI:
                     ),
                 },
             ],
-            "engines": {"ffmpeg": bool(caps.get("ffmpeg")), "libreoffice": bool(caps.get("libreoffice"))},
+            "engines": {
+                "ffmpeg": bool(caps.get("ffmpeg")),
+                "libreoffice": bool(caps.get("libreoffice")),
+                "rar_output": bool(caps.get("rar_encoder")),
+            },
             "ttl_seconds": config.TTL,
             "max_batch": 10,
+            "other_files": {
+                "ebooks": ["epub"],
+                "subtitles": ["srt", "vtt", "ass"],
+                "max_chapters": 500,
+                "max_cues": 100000,
+                "subtitle_max_size": 10 * config.MIB,
+            },
             "archive_options": {
                 "stream_targets": ["gz", "bz2", "xz"],
+                "pack_targets": sorted(ARCHIVES),
+                "max_pack_files": 10,
+                "max_pack_size": 512 * config.MIB,
                 "decompress_target": "original",
                 "rar": caps.get("rar", False),
+                "rar_output": bool(caps.get("rar_encoder")),
+                "rar_output_sources": ["zip", "7z"] if caps.get("rar_encoder") else [],
                 "max_expanded": 512 * config.MIB,
                 "max_members": 2000,
                 "arbitrary_files": True,
@@ -278,7 +316,9 @@ def create_app() -> FastAPI:
         return item
 
     @api.post("/api/files", status_code=201)
-    async def upload(file: Annotated[UploadFile, File()]):
+    async def upload(
+        file: Annotated[UploadFile, File()], purpose: Literal["convert", "compress"] = "convert"
+    ):
         nonlocal pending_uploads
         if len(uploads) + pending_uploads >= config.MAX_FILES:
             raise HTTPException(429, "临时文件已达上限，请删除部分文件后重试")
@@ -301,9 +341,13 @@ def create_app() -> FastAPI:
                     if disk_usage() + reserved_bytes + len(chunk) > config.DISK_LIMIT:
                         raise HTTPException(507, "本地临时存储空间不足，请删除文件后重试")
                     out.write(chunk)
-            if not size:
+            if not size and purpose != "compress":
                 raise HTTPException(422, "请上传非空文件")
-            info = await run_in_threadpool(inspect_file, source, name, caps)
+            info = (
+                FileInfo("archive", ext or "file", ["gz", "bz2", "xz"], ["原样打包文件，不解析文件内容。"])
+                if purpose == "compress"
+                else await run_in_threadpool(inspect_file, source, name, caps)
+            )
             if size > config.LIMITS[info.category]:
                 raise HTTPException(
                     413, f"此类别文件最多支持 {config.LIMITS[info.category] // config.MIB} MB"
@@ -337,10 +381,12 @@ def create_app() -> FastAPI:
     async def run_job(job: Job, item: Upload, worker_spec: dict | None = None):
         nonlocal reserved_bytes
         reserved = False
+        started_clock: float | None = None
         reservation = (
             1024
             if worker_spec
             and worker_spec["mode"] == "archive"
+            and not worker_spec.get("pack")
             and job.target not in {"gz", "bz2", "xz", "original"}
             else 512
         ) * config.MIB
@@ -349,6 +395,8 @@ def create_app() -> FastAPI:
         output = work / ("result." + job.target)
         try:
             async with semaphore:
+                job.started_at = time.time()
+                started_clock = time.monotonic()
                 job.status = "converting"
                 if disk_usage() + reserved_bytes + reservation > config.DISK_LIMIT:
                     raise ConversionError("临时存储不足以容纳转换副本，请删除部分文件后重试")
@@ -393,7 +441,9 @@ def create_app() -> FastAPI:
                         else "_converted" + (output.suffix if worker_spec else "." + job.target)
                     )
                 )
-                if job.target == "original":
+                if job.kind == "pack_archive":
+                    job.filename = "files_compressed." + job.target
+                elif job.target == "original":
                     suffix = "." + item.info.format
                     job.filename = (
                         item.name[: -len(suffix)]
@@ -413,6 +463,9 @@ def create_app() -> FastAPI:
             job.status = "failed"
             shutil.rmtree(work, ignore_errors=True)
         finally:
+            job.finished_at = time.time()
+            if started_clock is not None:
+                job.duration_seconds = max(0, time.monotonic() - started_clock)
             if reserved:
                 reserved_bytes -= reservation
             expires = time.time() + config.TTL
@@ -481,13 +534,14 @@ def create_app() -> FastAPI:
                 "caps": caps,
             }
         if spec is None and (
-            body.target in {"gz", "bz2", "xz", "original", "7z"} or item.info.format in {"7z", "rar"}
+            body.target in {"gz", "bz2", "xz", "original", "7z", "rar"} or item.info.format in {"7z", "rar"}
         ):
             spec = {
                 "mode": "archive",
                 "source": str(item.path),
                 "format": item.info.format,
                 "target": body.target,
+                "rar_encoder": caps.get("rar_encoder"),
             }
         item = get_upload(file_id)
         if item.active:
@@ -497,9 +551,44 @@ def create_app() -> FastAPI:
         if sum(item.id in (j.file_ids or [j.file_id]) for j in jobs.values()) >= 10:
             raise HTTPException(429, "此文件已生成 10 个转换任务，请删除文件后重新上传")
         item.active = True
-        job = Job(uuid.uuid4().hex, file_id, body.target)
+        job = Job(
+            uuid.uuid4().hex,
+            file_id,
+            body.target,
+            source_files=[{"name": item.name, "format": item.info.format}],
+        )
         jobs[job.id] = job
         task = asyncio.create_task(run_job(job, item, spec))
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        return public_job(job)
+
+    @api.post("/api/archives/pack", status_code=202)
+    async def pack(body: PackRequest):
+        if len(set(body.file_ids)) != len(body.file_ids):
+            raise HTTPException(422, "打包列表不能包含重复文件")
+        sources = [get_upload(file_id) for file_id in body.file_ids]
+        if sum(source.size for source in sources) > 512 * config.MIB:
+            raise HTTPException(413, "待打包文件总大小不能超过 512 MB")
+        if any(source.active for source in sources):
+            raise HTTPException(409, "选中的文件已有运行中的任务")
+        if sum(j.status in {"queued", "converting"} for j in jobs.values()) >= 16:
+            raise HTTPException(429, "转换队列已满，请稍后重试")
+        if any(sum(source.id in (j.file_ids or [j.file_id]) for j in jobs.values()) >= 10 for source in sources):
+            raise HTTPException(429, "选中的文件已达任务上限，请重新上传")
+        for source in sources:
+            source.active = True
+        job = Job(
+            uuid.uuid4().hex, sources[0].id, body.target,
+            file_ids=body.file_ids, kind="pack_archive",
+            source_files=[{"name": source.name, "format": source.info.format} for source in sources],
+        )
+        jobs[job.id] = job
+        spec = {
+            "mode": "archive", "pack": True, "target": body.target,
+            "sources": [{"path": str(source.path), "name": source.name} for source in sources],
+        }
+        task = asyncio.create_task(run_job(job, sources[0], spec))
         tasks.add(task)
         task.add_done_callback(tasks.discard)
         return public_job(job)
@@ -523,7 +612,14 @@ def create_app() -> FastAPI:
             raise HTTPException(429, "选中的图片已达任务上限，请重新上传")
         for source in sources:
             source.active = True
-        job = Job(uuid.uuid4().hex, sources[0].id, "pdf", file_ids=body.file_ids, kind="images_to_pdf")
+        job = Job(
+            uuid.uuid4().hex,
+            sources[0].id,
+            "pdf",
+            file_ids=body.file_ids,
+            kind="images_to_pdf",
+            source_files=[{"name": source.name, "format": source.info.format} for source in sources],
+        )
         jobs[job.id] = job
         spec = {
             "mode": "merge",

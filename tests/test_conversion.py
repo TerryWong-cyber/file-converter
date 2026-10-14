@@ -152,7 +152,7 @@ def test_limits_invalid_targets_empty_and_binary(client, monkeypatch):
 
 def test_delete_expiry_download_and_health(client):
     assert client.get("/api/health").json()["status"] == "ok"
-    assert len(client.get("/api/capabilities").json()["categories"]) == 5
+    assert len(client.get("/api/capabilities").json()["categories"]) == 6
     item = upload(client, "valid.txt", b"hello")
     _, job = convert(client, item, "html")
     assert client.delete(f"/api/files/{item['id']}").status_code == 204
@@ -351,3 +351,18 @@ def test_presentation_engine_when_installed(client):
     odp, _ = convert(client, item, "odp")
     with zipfile.ZipFile(io.BytesIO(odp)) as archive:
         assert b"presentation" in archive.read("mimetype")
+
+
+def test_job_reports_detected_source_and_server_timing(client):
+    item = upload(client, "source-misnamed.jpg", png())
+    before = time.time()
+    _, job = convert(client, item, "webp")
+    after = time.time()
+    assert job["source_files"] == [{"name": "source-misnamed.jpg", "format": "png"}]
+    assert before <= job["created_at"] <= job["started_at"] <= job["finished_at"] <= after
+    assert 0 <= job["duration_seconds"] <= after - before
+    # Re-reading the result must retain its original completion time and provenance.
+    stored = client.get(f"/api/jobs/{job['id']}").json()
+    assert stored["finished_at"] == job["finished_at"]
+    assert stored["duration_seconds"] == job["duration_seconds"]
+    assert stored["source_files"] == job["source_files"]

@@ -72,12 +72,20 @@ def run_worker(work: Path, specification: dict) -> dict:
     spec = work / "spec.json"
     spec.write_text(json.dumps(specification), encoding="utf-8")
     module = "app.archives" if specification["mode"] == "archive" else "app.pdf_images"
-    result = command([sys.executable, "-m", module, str(spec)], allow_failure=True)
+    result = command(
+        [sys.executable, "-m", module, str(spec)],
+        allow_failure=True,
+        kill_group=specification["mode"] == "archive",
+    )
     if result.returncode:
         error = work / "error.json"
         if error.exists():
             raise ConversionError(json.loads(error.read_text(encoding="utf-8"))["error"])
-        raise ConversionError("PDF 图片处理失败，请检查文件完整性或降低清晰度")
+        raise ConversionError(
+            "压缩包处理失败，请检查文件或转换引擎"
+            if specification["mode"] == "archive"
+            else "PDF 图片处理失败，请检查文件完整性或降低清晰度"
+        )
     return json.loads((work / "result.json").read_text(encoding="utf-8"))
 
 

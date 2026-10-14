@@ -6,8 +6,10 @@ import bz2
 import gzip
 import json
 import lzma
+import shutil
 import stat
 import sys
+import tarfile
 import tempfile
 import zipfile
 from pathlib import Path
@@ -137,7 +139,66 @@ class Factory(py7zr.WriterFactory):
             writer.close()
 
 
-def repack(source: Path, output: Path, fmt: str, target: str) -> None:
+def write_rar(
+    entries: list[tuple[str, int, bool]],
+    paths: dict[str, Path],
+    folder: Path,
+    output: Path,
+    encoder: str | None,
+) -> None:
+    if not encoder:
+        raise ConversionError("RAR 输出引擎不可用，请配置官方 rar 工具并重启服务")
+    if not entries:
+        raise ConversionError("RAR 输出至少需要一个文件或目录")
+    stage = folder / "rar-input"
+    stage.mkdir()
+    for name, _, directory in entries:
+        destination = stage / name.replace("\\", "/").rstrip("/")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if directory:
+            if destination.exists() and not destination.is_dir():
+                raise ConversionError("RAR 文件和目录名称冲突")
+            destination.mkdir(exist_ok=True)
+        else:
+            if destination.exists():
+                raise ConversionError("RAR 文件名称在当前文件系统中冲突")
+            shutil.move(paths[name], destination)
+    # Constant file mask, never interpret member names as CLI options or list files.
+    # Disable personal profiles, solid compression and unbounded dictionary/thread defaults.
+    command(
+        [
+            encoder,
+            "a",
+            "-cfg-",
+            "-m3",
+            "-md32m",
+            "-mt2",
+            "-s-",
+            "-r",
+            "-ep1",
+            "-idq",
+            "-y",
+            "--",
+            str(output.resolve()),
+            "*",
+        ],
+        cwd=stage,
+        output_limit=output,
+    )
+    if not output.exists() or not output.stat().st_size:
+        raise ConversionError("RAR 引擎未生成有效结果")
+    with rarfile.RarFile(output, errors="strict") as archive:
+        generated = rar_entries(archive)
+    expected_files = {name.replace("\\", "/"): size for name, size, directory in entries if not directory}
+    generated_files = {name: size for name, size, directory in generated if not directory}
+    expected_dirs = {name.replace("\\", "/").rstrip("/") for name, _, directory in entries if directory}
+    generated_dirs = {name.rstrip("/") for name, _, directory in generated if directory}
+    if expected_files != generated_files or not expected_dirs <= generated_dirs:
+        raise ConversionError("RAR 输出的文件清单与源文件不一致")
+    command([encoder, "t", "-cfg-", "-mt2", "-idq", "-y", "--", str(output.resolve())], cwd=stage)
+
+
+def repack(source: Path, output: Path, fmt: str, target: str, encoder: str | None = None) -> None:
     # Decode to generated paths, never to a member-supplied filesystem path.
     with tempfile.TemporaryDirectory(dir=output.parent) as temporary:
         folder = Path(temporary)
@@ -178,7 +239,9 @@ def repack(source: Path, output: Path, fmt: str, target: str) -> None:
                     if not directory:
                         with archive.open(name) as reader, paths[name].open("wb") as writer:
                             copy_bounded(reader, writer, budget)
-        if target == "7z":
+        if target == "rar":
+            write_rar(entries, paths, folder, output, encoder)
+        elif target == "7z":
             with py7zr.SevenZipFile(output, "w") as archive:
                 for name, _, directory in entries:
                     if directory:
@@ -196,7 +259,49 @@ def repack(source: Path, output: Path, fmt: str, target: str) -> None:
                         archive.write(paths[name], arcname=name)
 
 
+def pack_files(spec: dict, work: Path) -> dict:
+    target = spec["target"]
+    if target not in {"zip", "7z", "tar", "tar.gz", "tar.bz2", "tar.xz"}:
+        raise ConversionError("不支持此打包格式")
+    sources = spec["sources"]
+    if not 1 <= len(sources) <= 10:
+        raise ConversionError("一次最多打包 10 个文件")
+    if sum(Path(item["path"]).stat().st_size for item in sources) > MAX_EXPANDED:
+        raise ConversionError("待打包文件总大小不能超过 512 MB")
+    entries, used = [], set()
+    for item in sources:
+        path, name = Path(item["path"]), item["name"]
+        safe_name(name)
+        if Path(name).name != name or not path.is_file() or path.is_symlink():
+            raise ConversionError("无效打包文件")
+        candidate, number = name, 2
+        while candidate.casefold() in used:
+            candidate = f"{Path(name).stem} ({number}){Path(name).suffix}"
+            number += 1
+        used.add(candidate.casefold())
+        entries.append((path, candidate))
+    output = work / ("result." + target)
+    if target == "zip":
+        with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+            for path, name in entries:
+                archive.write(path, arcname=name)
+    elif target == "7z":
+        with py7zr.SevenZipFile(output, "w") as archive:
+            for path, name in entries:
+                archive.write(path, arcname=name)
+    else:
+        mode = {"tar": "w", "tar.gz": "w:gz", "tar.bz2": "w:bz2", "tar.xz": "w:xz"}[target]
+        with tarfile.open(output, mode) as archive:
+            for path, name in entries:
+                archive.add(path, arcname=name, recursive=False)
+    if output.stat().st_size > MAX_EXPANDED:
+        raise ConversionError("打包结果超过 512 MB 限制")
+    return {"output": output.name, "result_count": len(entries), "pages": []}
+
+
 def run(spec: dict, work: Path) -> dict:
+    if spec.get("pack"):
+        return pack_files(spec, work)
     source, fmt, target = Path(spec["source"]), spec["format"], spec["target"]
     output = work / ("result.bin" if target == "original" else "result." + target)
     if target == "original":
@@ -206,7 +311,7 @@ def run(spec: dict, work: Path) -> dict:
         with source.open("rb") as reader, STREAMS[target](output, "wb") as writer:
             copy_bounded(reader, writer, [0])
     else:
-        repack(source, output, fmt, target)
+        repack(source, output, fmt, target, spec.get("rar_encoder"))
     if output.stat().st_size > MAX_EXPANDED:
         raise ConversionError("转换结果超过 512 MB 限制")
     return {"output": output.name, "pages": [], "result_count": 1}
@@ -217,7 +322,9 @@ def isolated_inspect(source: Path, fmt: str) -> None:
         work = Path(folder)
         spec = work / "spec.json"
         spec.write_text(json.dumps({"source": str(source), "format": fmt, "inspect": True}))
-        result = command([sys.executable, "-m", "app.archives", str(spec)], allow_failure=True)
+        result = command(
+            [sys.executable, "-m", "app.archives", str(spec)], allow_failure=True, kill_group=True
+        )
         if result.returncode:
             error = work / "error.json"
             raise ConversionError(
