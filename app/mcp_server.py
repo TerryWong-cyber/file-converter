@@ -48,11 +48,14 @@ def create_mcp_server(api) -> FastMCP:
     mcp = FastMCP(
         "File Converter",
         instructions=(
-            "Query get_capabilities, then upload_file or use a file_id from POST /api/files. "
+            "Query get_capabilities, then import_file_from_url for public/signed HTTP(S) files, "
+            "or upload_file or use a file_id from POST /api/files. "
             "Select targets returned by the upload. Submit an operation, wait_job/get_job, "
             "then get_result. Jobs are asynchronous; queued does not mean completed. "
             "Uploads/results expire and do not survive restart. PDF pages are 1-based. "
-            "No arbitrary local path or remote URL imports. Large files use HTTP multipart upload."
+            "No local path imports. Private URL hosts require server allowlist configuration. "
+            "Results include files[] with reusable file_url links and expires_at. "
+            "Large files can use URL import or HTTP multipart upload."
         ),
         stateless_http=True,
         json_response=True,
@@ -88,9 +91,29 @@ def create_mcp_server(api) -> FastMCP:
         result = (await request("GET", "/api/capabilities")).json()
         result["mcp"] = {
             "upload_max_bytes": UPLOAD_LIMIT, "inline_result_max_bytes": RESULT_LIMIT,
+            "url_import_tool": "import_file_from_url",
+            "url_import_timeout_seconds": config.URL_IMPORT_TIMEOUT_SECONDS,
+            "output_files": "files[]: file_url, filename, mime_type, size_bytes, expires_at",
             "http_upload_url": config.PUBLIC_BASE_URL + "/api/files",
         }
         return result
+
+    @mcp.tool(annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, openWorldHint=True,
+    ))
+    async def import_file_from_url(
+        file_url: Annotated[str, Field(min_length=1, max_length=16384)],
+        filename: Annotated[str | None, Field(min_length=1, max_length=180)] = None,
+        purpose: Literal["auto", "convert", "compress"] = "auto",
+    ) -> dict[str, Any]:
+        """Download a public/signed HTTP(S) file URL; return id, targets and metadata.
+
+        Existing file size, format and storage limits apply. Private hosts require explicit
+        server configuration. No source Authorization headers are forwarded.
+        """
+        return (await request("POST", "/api/files/import-url", json={
+            "file_url": file_url, "filename": filename, "purpose": purpose,
+        })).json()
 
     @mcp.tool(annotations=write)
     async def upload_file(

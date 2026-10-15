@@ -28,3 +28,10 @@ MCP_ALLOWED_ORIGINS = os.getenv(
     "CONVERTER_MCP_ALLOWED_ORIGINS", "http://127.0.0.1:*,http://localhost:*,http://[::1]:*"
 ).split(",")
 ORIGINS = os.getenv("CONVERTER_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
+
+# Exact hostnames/IPs permitted for private URL imports (no wildcards).
+URL_IMPORT_ALLOWED_HOSTS = [
+    host.strip() for host in os.getenv("CONVERTER_URL_IMPORT_ALLOWED_HOSTS", "").split(",")
+    if host.strip()
+]
+URL_IMPORT_TIMEOUT_SECONDS = max(1, min(600, int(os.getenv("CONVERTER_URL_IMPORT_TIMEOUT_SECONDS", "120"))))

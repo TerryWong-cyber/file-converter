@@ -116,7 +116,7 @@ curl http://127.0.0.1:8000/api/health
 
 ## API
 
-服务同时支持 **MCP Streamable HTTP**，连接地址为 `http://127.0.0.1:8000/mcp/`，可作为 agent 的工具服务使用。13 个工具覆盖上传、转换、图片/视频处理、打包、合成 PDF、任务查询/等待、结果获取和删除；与网页共用现有任务流程。启动方式不变，更新依赖后重启服务即可。详见 [MCP 接入说明及 Python Agent 示例](MCP.md)。
+服务同时支持 **MCP Streamable HTTP**，连接地址为 `http://127.0.0.1:8000/mcp/`，可作为 agent 的工具服务使用。14 个工具覆盖上传、转换、图片/视频处理、打包、合成 PDF、任务查询/等待、结果获取和删除；与网页共用现有任务流程。启动方式不变，更新依赖后重启服务即可。详见 [MCP 接入说明及 Python Agent 示例](MCP.md)。
 
 | 接口 | 行为 |
 | --- | --- |
@@ -324,3 +324,8 @@ docker compose --env-file .env -f compose.yaml -f compose.rar.example.yaml up -d
 ```json
 {"mode":"audio","target":"original","encoding":"copy"}
 ```
+
+
+URL 文件导入可使用 MCP `import_file_from_url` 或 REST `POST /api/files/import-url`。
+处理结果新增统一 `files[]` 元数据，可将 `file_url` 直接交给其他处理服务。
+内网源站允许列表、有效期与完整调用示例见 [MCP 接入说明](MCP.md#url-文件输入与输出)。

@@ -28,6 +28,7 @@ CONVERTER_MCP_ALLOWED_ORIGINS=http://localhost:*,https://agent.example.com
 | 工具 | 参数与行为 |
 | --- | --- |
 | `get_capabilities` | 无参数；当前格式、引擎、限额，以及 MCP 上传/内联大小上限 |
+| `import_file_from_url` | `file_url`, 可选 `filename`, `purpose`；下载公开/签名 HTTP(S) 文件并返回上传 ID |
 | `upload_file` | `filename`, `content_base64`, `purpose`（默认 `auto`）；返回 `id`、`targets` 与元数据 |
 | `get_file` | `file_id`；查询文件格式、目标、图片/视频处理能力 |
 | `convert_file` | `file_id`, `options`；`options.target` 必填，其余按转换类型提供 |
@@ -46,15 +47,15 @@ CONVERTER_MCP_ALLOWED_ORIGINS=http://localhost:*,https://agent.example.com
 ### 完整调用流程
 
 1. `get_capabilities`，确认当前引擎与格式能力。
-2. 上传文件，读取响应 `id`（后续的 `file_id`）以及 `targets`。
+2. 使用 `import_file_from_url` 导入 URL 或上传文件，读取响应 `id`（后续的 `file_id`）以及 `targets`。
 3. `convert_file({"file_id":"...","options":{"target":"html"}})`，获取任务 `id`。
 4. `wait_job({"job_id":"...","timeout_seconds":30})`，若仍 queued/converting 则继续等待。
-5. `get_result({"job_id":"..."})`，用 HTTP GET 下载 `download_url`。
+5. `get_result({"job_id":"..."})`，用 HTTP GET 下载 `files[].file_url`（兼容保留 `download_url`）。
 6. 需要直接获得小结果时用 `get_result({"job_id":"...","inline":true})`，解码 `content_base64`。
 
 MCP Base64 上传限制为 **2 MiB 原始字节**，不接受 data URI 前缀。较大文件由 agent 运行环境通过 `POST /api/files?purpose=auto` 的 multipart 字段 `file` 上传，再把返回 ID 交给 MCP 工具。该限制独立于 REST 分类上传限额；MCP 请求体限制为 3 MiB。压缩用途可上传任意文件或空文件，`purpose=convert` 严格识别可转换输入。
 
-内联输出限制为 **1 MiB**；超过时返回 `download_url` 与 `inline_error`，不读取大结果到 MCP 响应。大视频、压缩包等用 HTTP 流式下载。服务不接受 agent 提供服务器文件路径或远程下载 URL；远端 agent 的文件先上传。保留原始文件，处理产生独立结果。
+内联输出限制为 **1 MiB**；超过时返回 `download_url` 与 `inline_error`，不读取大结果到 MCP 响应。大视频、压缩包等用 HTTP 流式下载。服务不接受服务器文件路径；公开/签名远程 URL 使用 `import_file_from_url` 导入。保留原始文件，处理产生独立结果。
 
 转换参数使用原有 API 语义，PDF 页码从 **1** 开始。例如：
 
@@ -89,6 +90,39 @@ uv run pytest tests/test_mcp.py -q
 uv run ruff check app tests examples main.py
 ```
 
-测试覆盖协议初始化、13 个工具发现与 Schema、官方 SDK 完整转换、共享 REST 状态、Base64/ID/参数校验、打包、图片处理、图片合成 PDF、视频快速静音与原始音频提取、运行中锁定、限时等待、失败任务、结果限额、过期、删除、token 和 Host/Origin 校验。
+测试覆盖协议初始化、14 个工具发现与 Schema、官方 SDK 完整转换、共享 REST 状态、Base64/ID/参数校验、打包、图片处理、图片合成 PDF、视频快速静音与原始音频提取、运行中锁定、限时等待、失败任务、结果限额、过期、删除、token 和 Host/Origin 校验。
 
 协议实现参考：[官方 MCP Python SDK v1.x](https://github.com/modelcontextprotocol/python-sdk/tree/v1.x)。
+
+
+## URL 文件输入与输出
+
+```json
+{"name":"import_file_from_url","arguments":{"file_url":"https://files.example.com/notes.txt?signature=..."}}
+```
+
+REST 对应 `POST /api/files/import-url`，JSON 字段相同。URL 下载后复用原上传函数，
+`purpose` 默认 `auto`，返回 `id`、`targets` 和文件元数据；后续继续用 ID 调用转换、
+图片/视频处理或打包，不重复下载源文件。`filename` 可选，用于没有扩展名的云存储下载地址。
+
+默认仅允许公网 HTTP(S)，不接受 URL 用户名/密码或 fragment，不转发任何源站访问密钥；
+云文件请由上游生成签名直链。每次重定向重新验证主机和 DNS 地址，最多跟随 3 次；
+连接固定到已验证 IP，HTTPS 保留原主机证书检查，签名 query 原样保留。不使用环境代理。
+配置内网源站或 PDF 服务（精确主机名/IP，无端口和通配符）：
+
+```dotenv
+CONVERTER_URL_IMPORT_ALLOWED_HOSTS=files.internal,192.168.3.67
+CONVERTER_URL_IMPORT_TIMEOUT_SECONDS=120
+CONVERTER_PUBLIC_BASE_URL=http://192.168.3.67:8000
+```
+
+远程下载遵循全局大小上限，再经过类别限额、磁盘限额、格式与内容校验；并发数为 WORKERS。
+未完整下载、超限、超时或格式错误不会注册上传。上游需要返回原始文件内容，不是分享网页。
+HTTP 压缩传输表示被拒绝，文件本身可以是合法压缩包。
+
+完成任务统一返回 `files[]`：`file_url`、`filename`、`mime_type`、`size_bytes`、
+ISO UTC `expires_at`。未完成时 `files=[]`，现有 `download_url` 与其他字段保持兼容。
+目前一个任务返回一个下载文件；多页/多表结果仍遵循现有 ZIP/工作簿打包规则。
+结果 URL 使用已有随机 ID 与任务 TTL，任何持有链接的人都可读取，删除或重启也会失效。
+MCP token 仍只保护 MCP，REST 导入和随机 ID 下载需按部署要求加网关控制。
+输出可直接交给其他服务的 URL 导入工具；这一步不自动上传 OSS/S3，也不产生永久云文件引用。

@@ -63,7 +63,7 @@ def test_handshake_discovery_and_schemas(client):
     assert response.status_code == 200
     assert response.json()["result"]["serverInfo"]["name"] == "File Converter"
     tools = rpc(client, "tools/list").json()["result"]["tools"]
-    assert len(tools) == 13
+    assert len(tools) == 14
     by_name = {tool["name"]: tool for tool in tools}
     schema = by_name["convert_file"]["inputSchema"]
     assert schema["$defs"]["ConvertRequest"]["required"] == ["target"]
@@ -210,7 +210,7 @@ def test_official_sdk_end_to_end(client):
             ClientSession(read, write) as session,
         ):
             await session.initialize()
-            assert len((await session.list_tools()).tools) == 13
+            assert len((await session.list_tools()).tools) == 14
             result = await session.call_tool("upload_file", {
                 "filename": "sdk.txt", "content_base64": base64.b64encode(b"SDK hello").decode(),
             })

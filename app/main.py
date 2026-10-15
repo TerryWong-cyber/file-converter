@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import mimetypes
 import re
 import shutil
 import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -33,9 +35,10 @@ from .converters import (
 from .image_processing import ImageRequest, dimensions, metadata
 from .mcp_server import MCPAccessMiddleware, create_mcp_server
 from .pdf_images import MAX_IMAGES, MAX_PAGES, TARGETS, run_worker, validate_export
-from .requests import ConvertRequest, MergeRequest, PackRequest
+from .requests import ConvertRequest, MergeRequest, PackRequest, URLImportRequest
 from .tabular import FORMATS as TABLE_FORMATS
 from .tabular import MAX_CELLS, MAX_COLUMNS, MAX_ROWS, MAX_SHEETS, choose_sheets, convert_table
+from .url_files import fetch_file
 from .video_processing import RESOLUTIONS, VideoRequest
 from .video_processing import validate as validate_video
 
@@ -91,7 +94,17 @@ def public_file(item: Upload) -> dict:
 
 
 def public_job(item: Job) -> dict:
+    files = []
+    if item.status == "completed" and item.result and item.filename:
+        files = [{
+            "file_url": config.PUBLIC_BASE_URL + f"/api/jobs/{item.id}/download",
+            "filename": item.filename,
+            "mime_type": mimetypes.guess_type(item.filename)[0] or "application/octet-stream",
+            "size_bytes": item.size,
+            "expires_at": datetime.fromtimestamp(item.expires, UTC).isoformat() if item.expires else None,
+        }]
     return {
+        "files": files,
         "id": item.id,
         "file_id": item.file_id,
         "file_ids": item.file_ids or [item.file_id],
@@ -379,6 +392,22 @@ def create_app() -> FastAPI:
         finally:
             pending_uploads -= 1
             await file.close()
+
+    url_import_slots = asyncio.Semaphore(config.WORKERS)
+
+    @api.post("/api/files/import-url", status_code=201)
+    async def import_file_from_url(request: URLImportRequest):
+        async with url_import_slots:
+            remote = await fetch_file(
+                request.file_url, request.filename, max_bytes=max(config.LIMITS.values()),
+                timeout_seconds=config.URL_IMPORT_TIMEOUT_SECONDS,
+                allowed_hosts=config.URL_IMPORT_ALLOWED_HOSTS,
+            )
+            file = UploadFile(file=remote.file, filename=remote.filename, size=remote.size)
+            try:
+                return await upload(file, request.purpose)
+            finally:
+                await file.close()
 
     def disk_usage() -> int:
         total = 0

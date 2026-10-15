@@ -8,6 +8,13 @@ from .pdf_images import MAX_IMAGES
 from .tabular import MAX_SHEETS
 
 
+class URLImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    file_url: str = Field(min_length=1, max_length=16384)
+    filename: str | None = Field(default=None, min_length=1, max_length=180)
+    purpose: Literal["auto", "convert", "compress"] = "auto"
+
+
 class ConvertRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     target: str = Field(min_length=1, max_length=12)
