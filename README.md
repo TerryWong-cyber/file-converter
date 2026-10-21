@@ -329,3 +329,8 @@ docker compose --env-file .env -f compose.yaml -f compose.rar.example.yaml up -d
 URL 文件导入可使用 MCP `import_file_from_url` 或 REST `POST /api/files/import-url`。
 处理结果新增统一 `files[]` 元数据，可将 `file_url` 直接交给其他处理服务。
 内网源站允许列表、有效期与完整调用示例见 [MCP 接入说明](MCP.md#url-文件输入与输出)。
+
+
+## File Service integration
+
+所有文件持久化与下载均经过 file-service，配置见 [文件服务接入](FILE_SERVICE.md)。

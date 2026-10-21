@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Local temporary-file conversion API"
 requires-python = ">=3.11"
 dependencies = [
+    "pydantic-settings>=2.5,<3",
     "fastapi>=0.115,<1",
     "uvicorn[standard]>=0.34,<1",
     "python-multipart>=0.0.20",

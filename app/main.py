@@ -2,20 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import mimetypes
 import re
 import shutil
 import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from . import config
@@ -32,6 +30,7 @@ from .converters import (
     image_inputs,
     inspect_file,
 )
+from .file_service_client import FileServiceClient, FileServiceError
 from .image_processing import ImageRequest, dimensions, metadata
 from .mcp_server import MCPAccessMiddleware, create_mcp_server
 from .pdf_images import MAX_IMAGES, MAX_PAGES, TARGETS, run_worker, validate_export
@@ -56,6 +55,7 @@ class Upload:
     active: bool = False
     inspection_error: str | None = None
     image_edit: dict | None = None
+    artifact: dict | None = None
 
 
 @dataclass
@@ -78,11 +78,14 @@ class Job:
     finished_at: float | None = None
     duration_seconds: float | None = None
     source_files: list[dict[str, str]] = field(default_factory=list)
+    artifact: dict | None = None
 
 
 def public_file(item: Upload) -> dict:
     return {
         "id": item.id,
+        "file_service_id": item.artifact["file_id"] if item.artifact else None,
+        "files": [item.artifact] if item.artifact else [],
         "inspection_error": item.inspection_error,
         "image_edit": item.image_edit,
         "name": item.name,
@@ -94,15 +97,7 @@ def public_file(item: Upload) -> dict:
 
 
 def public_job(item: Job) -> dict:
-    files = []
-    if item.status == "completed" and item.result and item.filename:
-        files = [{
-            "file_url": config.PUBLIC_BASE_URL + f"/api/jobs/{item.id}/download",
-            "filename": item.filename,
-            "mime_type": mimetypes.guess_type(item.filename)[0] or "application/octet-stream",
-            "size_bytes": item.size,
-            "expires_at": datetime.fromtimestamp(item.expires, UTC).isoformat() if item.expires else None,
-        }]
+    files = [item.artifact] if item.status == "completed" and item.artifact else []
     return {
         "files": files,
         "id": item.id,
@@ -127,6 +122,7 @@ def public_job(item: Job) -> dict:
 
 
 def create_app() -> FastAPI:
+    remote_files = FileServiceClient()
     uploads: dict[str, Upload] = {}
     jobs: dict[str, Job] = {}
     tasks: set[asyncio.Task] = set()
@@ -180,6 +176,13 @@ def create_app() -> FastAPI:
     )
     api.state.uploads = uploads
     api.state.jobs = jobs
+
+    @api.exception_handler(FileServiceError)
+    async def file_service_error(request, exc):
+        return JSONResponse(
+            status_code=exc.status,
+            content={"detail": exc.code, **({"file_id": exc.file_id} if hasattr(exc, "file_id") else {})},
+        )
 
     @api.exception_handler(ConversionError)
     async def conversion_error(request, exc):
@@ -352,7 +355,9 @@ def create_app() -> FastAPI:
             if not size and purpose == "convert":
                 raise HTTPException(422, "请上传非空文件")
             inspection_error = None
-            raw_info = FileInfo("archive", ext or "file", ["gz", "bz2", "xz"], ["原样打包文件，不解析文件内容。"])
+            raw_info = FileInfo(
+                "archive", ext or "file", ["gz", "bz2", "xz"], ["原样打包文件，不解析文件内容。"]
+            )
             if purpose == "compress":
                 info = raw_info
             else:
@@ -365,7 +370,9 @@ def create_app() -> FastAPI:
                 except Exception as exc:
                     if purpose != "auto":
                         raise
-                    inspection_error = str(exc) if isinstance(exc, ConversionError) else "无法识别可转换的内容"
+                    inspection_error = (
+                        str(exc) if isinstance(exc, ConversionError) else "无法识别可转换的内容"
+                    )
                     info = raw_info
             if size > config.LIMITS[info.category]:
                 raise HTTPException(
@@ -376,13 +383,21 @@ def create_app() -> FastAPI:
             if not info.targets:
                 raise HTTPException(422, "当前环境没有可用的转换目标")
             item = Upload(
-                file_id, name, size, source, info, time.time() + config.TTL,
+                file_id,
+                name,
+                size,
+                source,
+                info,
+                time.time() + config.TTL,
                 inspection_error=inspection_error,
             )
             item.image_edit = await run_in_threadpool(metadata, source, info.category, info.format)
+            item.artifact = await remote_files.publish(
+                source, name, metadata={"source": "file-converter", "kind": "original"}
+            )
             uploads[file_id] = item
             return public_file(item)
-        except (HTTPException, ConversionError):
+        except (HTTPException, ConversionError, FileServiceError):
             shutil.rmtree(folder, ignore_errors=True)
             raise
         except Exception as exc:
@@ -399,7 +414,9 @@ def create_app() -> FastAPI:
     async def import_file_from_url(request: URLImportRequest):
         async with url_import_slots:
             remote = await fetch_file(
-                request.file_url, request.filename, max_bytes=max(config.LIMITS.values()),
+                request.file_url,
+                request.filename,
+                max_bytes=max(config.LIMITS.values()),
                 timeout_seconds=config.URL_IMPORT_TIMEOUT_SECONDS,
                 allowed_hosts=config.URL_IMPORT_ALLOWED_HOSTS,
             )
@@ -487,7 +504,9 @@ def create_app() -> FastAPI:
                 elif job.kind == "image_process":
                     job.filename = stem + "_processed." + job.target
                 elif job.kind in {"video_process", "audio_extract"}:
-                    job.filename = stem + ("_audio." if job.kind == "audio_extract" else "_processed.") + job.target
+                    job.filename = (
+                        stem + ("_audio." if job.kind == "audio_extract" else "_processed.") + job.target
+                    )
                 elif job.target == "original":
                     suffix = "." + item.info.format
                     job.filename = (
@@ -499,12 +518,21 @@ def create_app() -> FastAPI:
                 elif job.target in {"gz", "bz2", "xz"}:
                     job.filename = item.name + "." + job.target
                 job.size = output.stat().st_size
+                job.artifact = await remote_files.publish(
+                    output, job.filename, metadata={"source": "file-converter", "kind": "result"}
+                )
                 job.status = "completed"
         except Exception as exc:
             logger.exception("Conversion failed for job %s", job.id)
             job.error = (
                 str(exc) if isinstance(exc, ConversionError) else "转换失败，请检查文件或尝试其他目标格式"
             )
+            if isinstance(exc, FileServiceError):
+                job.error = "File Service: " + exc.code
+                if hasattr(exc, "file_id"):
+                    job.error += (
+                        "; uploaded file_id=" + exc.file_id + "; resolve this ID instead of re-uploading"
+                    )
             job.status = "failed"
             shutil.rmtree(work, ignore_errors=True)
         finally:
@@ -622,12 +650,22 @@ def create_app() -> FastAPI:
         if sum(item.id in (j.file_ids or [j.file_id]) for j in jobs.values()) >= 10:
             raise HTTPException(429, "此文件已达 10 个任务上限，请删除旧结果或重新上传")
         item.active = True
-        job = Job(uuid.uuid4().hex, file_id, target,
-                  kind="audio_extract" if body.mode == "audio" else "video_process",
-                  source_files=[{"name": item.name, "format": item.info.format}])
+        job = Job(
+            uuid.uuid4().hex,
+            file_id,
+            target,
+            kind="audio_extract" if body.mode == "audio" else "video_process",
+            source_files=[{"name": item.name, "format": item.info.format}],
+        )
         jobs[job.id] = job
-        spec = {"mode": "video_process", "source": str(item.path), "format": item.info.format,
-                "metadata": meta, "caps": caps, "options": body.model_dump(exclude_unset=True)}
+        spec = {
+            "mode": "video_process",
+            "source": str(item.path),
+            "format": item.info.format,
+            "metadata": meta,
+            "caps": caps,
+            "options": body.model_dump(exclude_unset=True),
+        }
         task = asyncio.create_task(run_job(job, item, spec))
         tasks.add(task)
         task.add_done_callback(tasks.discard)
@@ -645,11 +683,20 @@ def create_app() -> FastAPI:
         work.mkdir()
         try:
             async with semaphore:
-                result = await run_in_threadpool(run_worker, work, {
-                    "mode": "image_process", "preview": True, "source": str(item.path),
-                })
-                return Response((work / result["output"]).read_bytes(), media_type="image/png",
-                                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+                result = await run_in_threadpool(
+                    run_worker,
+                    work,
+                    {
+                        "mode": "image_process",
+                        "preview": True,
+                        "source": str(item.path),
+                    },
+                )
+                return Response(
+                    (work / result["output"]).read_bytes(),
+                    media_type="image/png",
+                    headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+                )
         finally:
             shutil.rmtree(work, ignore_errors=True)
             item.active = False
@@ -668,8 +715,13 @@ def create_app() -> FastAPI:
         if sum(item.id in (j.file_ids or [j.file_id]) for j in jobs.values()) >= 10:
             raise HTTPException(429, "此文件已达 10 个任务上限，请删除旧结果或重新上传")
         item.active = True
-        job = Job(uuid.uuid4().hex, file_id, body.target, kind="image_process",
-                  source_files=[{"name": item.name, "format": item.info.format}])
+        job = Job(
+            uuid.uuid4().hex,
+            file_id,
+            body.target,
+            kind="image_process",
+            source_files=[{"name": item.name, "format": item.info.format}],
+        )
         jobs[job.id] = job
         spec = {"mode": "image_process", "source": str(item.path), "options": body.model_dump()}
         task = asyncio.create_task(run_job(job, item, spec))
@@ -690,18 +742,25 @@ def create_app() -> FastAPI:
             raise HTTPException(409, "选中的文件已有运行中的任务")
         if sum(j.status in {"queued", "converting"} for j in jobs.values()) >= 16:
             raise HTTPException(429, "转换队列已满，请稍后重试")
-        if any(sum(source.id in (j.file_ids or [j.file_id]) for j in jobs.values()) >= 10 for source in sources):
+        if any(
+            sum(source.id in (j.file_ids or [j.file_id]) for j in jobs.values()) >= 10 for source in sources
+        ):
             raise HTTPException(429, "选中的文件已达任务上限，请重新上传")
         for source in sources:
             source.active = True
         job = Job(
-            uuid.uuid4().hex, sources[0].id, body.target,
-            file_ids=body.file_ids, kind="pack_archive",
+            uuid.uuid4().hex,
+            sources[0].id,
+            body.target,
+            file_ids=body.file_ids,
+            kind="pack_archive",
             source_files=[{"name": source.name, "format": source.info.format} for source in sources],
         )
         jobs[job.id] = job
         spec = {
-            "mode": "archive", "pack": True, "target": body.target,
+            "mode": "archive",
+            "pack": True,
+            "target": body.target,
             "sources": [{"path": str(source.path), "name": source.name} for source in sources],
         }
         task = asyncio.create_task(run_job(job, sources[0], spec))
@@ -758,19 +817,22 @@ def create_app() -> FastAPI:
 
     @api.get("/api/jobs/{job_id}")
     async def status(job_id: str):
-        return public_job(get_job(job_id))
+        job = get_job(job_id)
+        if job.artifact:
+            import httpx
+
+            async with httpx.AsyncClient() as client:
+                job.artifact = await remote_files.resolve(client, job.artifact["file_id"])
+        return public_job(job)
 
     @api.get("/api/jobs/{job_id}/download")
     async def download(job_id: str):
         job = get_job(job_id)
-        if job.status != "completed" or not job.result or not job.result.is_file():
+        if job.status != "completed":
             raise HTTPException(409, "转换尚未完成，没有可下载的文件")
-        return FileResponse(
-            job.result,
-            filename=job.filename,
-            media_type="application/octet-stream",
-            headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"},
-        )
+        if not job.artifact:
+            raise HTTPException(404, "result file not found")
+        return await remote_files.content_response(job.artifact["file_id"], download=True)
 
     @api.delete("/api/jobs/{job_id}", status_code=204)
     async def delete_result(job_id: str):

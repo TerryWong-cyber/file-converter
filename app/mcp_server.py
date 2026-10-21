@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import binascii
+import json
 import secrets
 import time
 from typing import Annotated, Any, Literal
@@ -38,7 +39,8 @@ class MCPAccessMiddleware:
             expected = ("Bearer " + self.token).encode()
             if not secrets.compare_digest(supplied, expected):
                 return await JSONResponse(
-                    {"detail": "MCP requires a valid bearer token"}, status_code=401,
+                    {"detail": "MCP requires a valid bearer token"},
+                    status_code=401,
                     headers={"WWW-Authenticate": "Bearer"},
                 )(scope, receive, send)
         await self.app(scope, receive, send)
@@ -77,11 +79,20 @@ def create_mcp_server(api) -> FastMCP:
         ) as client:
             response = await client.request(method, path, **kwargs)
         if response.is_error:
-            raise ToolError(f"HTTP {response.status_code}: {response.json().get('detail', 'Request failed')}")
+            body = response.json()
+            raise ToolError(
+                json.dumps(
+                    {
+                        "status": response.status_code,
+                        "detail": body.get("detail", "Request failed"),
+                        **({"file_id": body["file_id"]} if body.get("file_id") else {}),
+                    }
+                )
+            )
         return response
 
     def job_info(job: dict) -> dict[str, Any]:
-        if job.get("download_url"):
+        if (job.get("download_url") or "").startswith("/"):
             job["download_url"] = config.PUBLIC_BASE_URL + job["download_url"]
         return job
 
@@ -90,7 +101,8 @@ def create_mcp_server(api) -> FastMCP:
         """List current engines, input formats, options and limits. Check before choosing operations."""
         result = (await request("GET", "/api/capabilities")).json()
         result["mcp"] = {
-            "upload_max_bytes": UPLOAD_LIMIT, "inline_result_max_bytes": RESULT_LIMIT,
+            "upload_max_bytes": UPLOAD_LIMIT,
+            "inline_result_max_bytes": RESULT_LIMIT,
             "url_import_tool": "import_file_from_url",
             "url_import_timeout_seconds": config.URL_IMPORT_TIMEOUT_SECONDS,
             "output_files": "files[]: file_url, filename, mime_type, size_bytes, expires_at",
@@ -98,9 +110,13 @@ def create_mcp_server(api) -> FastMCP:
         }
         return result
 
-    @mcp.tool(annotations=ToolAnnotations(
-        readOnlyHint=False, destructiveHint=False, openWorldHint=True,
-    ))
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            openWorldHint=True,
+        )
+    )
     async def import_file_from_url(
         file_url: Annotated[str, Field(min_length=1, max_length=16384)],
         filename: Annotated[str | None, Field(min_length=1, max_length=180)] = None,
@@ -111,9 +127,17 @@ def create_mcp_server(api) -> FastMCP:
         Existing file size, format and storage limits apply. Private hosts require explicit
         server configuration. No source Authorization headers are forwarded.
         """
-        return (await request("POST", "/api/files/import-url", json={
-            "file_url": file_url, "filename": filename, "purpose": purpose,
-        })).json()
+        return (
+            await request(
+                "POST",
+                "/api/files/import-url",
+                json={
+                    "file_url": file_url,
+                    "filename": filename,
+                    "purpose": purpose,
+                },
+            )
+        ).json()
 
     @mcp.tool(annotations=write)
     async def upload_file(
@@ -133,9 +157,9 @@ def create_mcp_server(api) -> FastMCP:
             raise ToolError("content_base64 must be valid Base64 without a data URI prefix") from exc
         if len(data) > UPLOAD_LIMIT:
             raise ToolError("MCP uploads are limited to 2 MiB; use HTTP multipart upload")
-        return (await request(
-            "POST", "/api/files", params={"purpose": purpose}, files={"file": (filename, data)}
-        )).json()
+        return (
+            await request("POST", "/api/files", params={"purpose": purpose}, files={"file": (filename, data)})
+        ).json()
 
     @mcp.tool(annotations=read)
     async def get_file(file_id: FileID) -> dict[str, Any]:
@@ -150,16 +174,24 @@ def create_mcp_server(api) -> FastMCP:
         Tables: sheets, formula_mode, bundle. Video animation: start,duration,fps,width.
         Other conversions accept target only. Poll returned job id before downloading.
         """
-        return job_info((await request(
-            "POST", f"/api/files/{file_id}/convert", json=options.model_dump(exclude_unset=True)
-        )).json())
+        return job_info(
+            (
+                await request(
+                    "POST", f"/api/files/{file_id}/convert", json=options.model_dump(exclude_unset=True)
+                )
+            ).json()
+        )
 
     @mcp.tool(annotations=write)
     async def process_image(file_id: FileID, options: ImageRequest) -> dict[str, Any]:
         """Crop, rotate, flip, resize or compress a single-frame bitmap; creates a separate result."""
-        return job_info((await request(
-            "POST", f"/api/files/{file_id}/image-process", json=options.model_dump(exclude_unset=True)
-        )).json())
+        return job_info(
+            (
+                await request(
+                    "POST", f"/api/files/{file_id}/image-process", json=options.model_dump(exclude_unset=True)
+                )
+            ).json()
+        )
 
     @mcp.tool(annotations=write)
     async def process_video(file_id: FileID, options: VideoRequest) -> dict[str, Any]:
@@ -168,9 +200,13 @@ def create_mcp_server(api) -> FastMCP:
         Times are seconds. Copy mode preserves encoding; use resolution='original'.
         For original audio extraction use mode='audio',target='original',encoding='copy'.
         """
-        return job_info((await request(
-            "POST", f"/api/files/{file_id}/video-process", json=options.model_dump(exclude_unset=True)
-        )).json())
+        return job_info(
+            (
+                await request(
+                    "POST", f"/api/files/{file_id}/video-process", json=options.model_dump(exclude_unset=True)
+                )
+            ).json()
+        )
 
     @mcp.tool(annotations=write)
     async def pack_archive(options: PackRequest) -> dict[str, Any]:
@@ -189,7 +225,8 @@ def create_mcp_server(api) -> FastMCP:
 
     @mcp.tool(annotations=read)
     async def wait_job(
-        job_id: FileID, timeout_seconds: Annotated[int, Field(ge=0, le=30, strict=True)] = 10,
+        job_id: FileID,
+        timeout_seconds: Annotated[int, Field(ge=0, le=30, strict=True)] = 10,
     ) -> dict[str, Any]:
         """Wait up to 30 seconds for a terminal state. Timeout returns current status; call again if needed."""
         deadline = time.monotonic() + timeout_seconds
