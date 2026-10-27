@@ -17,6 +17,7 @@ from pydantic import Field
 from starlette.responses import JSONResponse
 
 from . import config
+from .tracking import tracking
 from .image_processing import ImageRequest
 from .requests import ConvertRequest, MergeRequest, PackRequest
 from .video_processing import VideoRequest
@@ -77,7 +78,13 @@ def create_mcp_server(api) -> FastMCP:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=api), base_url="http://converter.internal"
         ) as client:
-            response = await client.request(method, path, **kwargs)
+            try:
+                incoming = mcp.get_context().request_context.request
+                headers = dict(incoming.headers) if incoming is not None else {}
+            except ValueError:
+                headers = {}
+            with tracking.incoming(headers):
+                response = await client.request(method, path, headers=tracking.propagation_headers(), **kwargs)
         if response.is_error:
             body = response.json()
             raise ToolError(

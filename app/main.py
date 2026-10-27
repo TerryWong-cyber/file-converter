@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from . import config
+from .tracking import tracking
 from .animated_media import DEFAULT_CLIP, MAX_FRAMES, MAX_TOTAL_PIXELS
 from .converters import (
     ARCHIVES,
@@ -174,6 +175,7 @@ def create_app() -> FastAPI:
         allow_methods=["GET", "POST", "DELETE"],
         allow_headers=["Content-Type"],
     )
+    tracking.install(api)
     api.state.uploads = uploads
     api.state.jobs = jobs
 
@@ -437,6 +439,19 @@ def create_app() -> FastAPI:
         return total
 
     async def run_job(job: Job, item: Upload, worker_spec: dict | None = None):
+        await asyncio.to_thread(tracking.start, job.id, "文件处理 · " + job.target, queued=True)
+        try:
+            with tracking.scope(job.id):
+                await _run_job(job, item, worker_spec)
+        except BaseException:
+            await asyncio.to_thread(tracking.fail, job.id)
+            raise
+        if job.status == "completed":
+            await asyncio.to_thread(tracking.finish, job.id, public_job(job))
+        else:
+            await asyncio.to_thread(tracking.fail, job.id)
+
+    async def _run_job(job: Job, item: Upload, worker_spec: dict | None = None):
         nonlocal reserved_bytes
         reserved = False
         started_clock: float | None = None
@@ -456,6 +471,7 @@ def create_app() -> FastAPI:
                 job.started_at = time.time()
                 started_clock = time.monotonic()
                 job.status = "converting"
+                await asyncio.to_thread(tracking.write, job.id, "running")
                 if disk_usage() + reserved_bytes + reservation > config.DISK_LIMIT:
                     raise ConversionError("临时存储不足以容纳转换副本，请删除部分文件后重试")
                 reserved_bytes += reservation
