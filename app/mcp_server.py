@@ -18,6 +18,7 @@ from starlette.responses import JSONResponse
 
 from . import config
 from .tracking import tracking
+from .service_identity import user_headers
 from .image_processing import ImageRequest
 from .requests import ConvertRequest, MergeRequest, PackRequest
 from .video_processing import VideoRequest
@@ -84,7 +85,7 @@ def create_mcp_server(api) -> FastMCP:
             except ValueError:
                 headers = {}
             with tracking.incoming(headers):
-                response = await client.request(method, path, headers=tracking.propagation_headers(), **kwargs)
+                response = await client.request(method, path, headers=user_headers({**tracking.propagation_headers(), **({"Authorization": headers["authorization"]} if headers.get("authorization") else {})}), **kwargs)
         if response.is_error:
             body = response.json()
             raise ToolError(

@@ -16,6 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
+from .service_identity import delegated_user_id
 from . import config
 from .tracking import tracking
 from .animated_media import DEFAULT_CLIP, MAX_FRAMES, MAX_TOTAL_PIXELS
@@ -57,6 +58,7 @@ class Upload:
     inspection_error: str | None = None
     image_edit: dict | None = None
     artifact: dict | None = None
+    access_scope: str | None = field(default_factory=delegated_user_id, repr=False)
 
 
 @dataclass
@@ -80,6 +82,7 @@ class Job:
     duration_seconds: float | None = None
     source_files: list[dict[str, str]] = field(default_factory=list)
     artifact: dict | None = None
+    access_scope: str | None = field(default_factory=delegated_user_id, repr=False)
 
 
 def public_file(item: Upload) -> dict:
@@ -318,6 +321,8 @@ def create_app() -> FastAPI:
 
     def get_upload(file_id: str) -> Upload:
         item = uploads.get(file_id)
+        if item is not None and item.access_scope != delegated_user_id():
+            raise HTTPException(404, "file not found")
         if not item or (item.expires <= time.time() and not item.active):
             if item:
                 remove(item)
@@ -825,6 +830,8 @@ def create_app() -> FastAPI:
 
     def get_job(job_id: str) -> Job:
         job = jobs.get(job_id)
+        if job is not None and job.access_scope != delegated_user_id():
+            raise HTTPException(404, "job not found")
         if not job:
             raise HTTPException(404, "任务不存在或已过期")
         for file_id in job.file_ids or [job.file_id]:
