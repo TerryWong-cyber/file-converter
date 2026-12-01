@@ -1,49 +1,42 @@
 services:
   converter:
     build: .
+    init: true
     restart: unless-stopped
-    ports:
-      - "8040:8000"
-
+    env_file:
+      - "${CONVERTER_ENV_FILE:-.env}"
     environment:
-      FILE_SERVICE_BASE_URL: ${FILE_SERVICE_BASE_URL:-}
-      FILE_SERVICE_TOKEN: ${FILE_SERVICE_TOKEN:-}
-      FILE_SERVICE_STORAGE_NAMESPACE: ${FILE_SERVICE_STORAGE_NAMESPACE:-default}
-      FILE_SERVICE_TIMEOUT_SECONDS: ${FILE_SERVICE_TIMEOUT_SECONDS:-120}
-      # task-service tracking uses the same project .env as other service settings.
-      TASK_SERVICE_BASE_URL: ${TASK_SERVICE_BASE_URL:-}
-      TASK_SERVICE_TOKEN: ${TASK_SERVICE_TOKEN:-}
-      TASK_SERVICE_OWNER_ID: ${TASK_SERVICE_OWNER_ID:-local}
-      TASK_SERVICE_DATABASE_URL: ${TASK_SERVICE_DATABASE_URL:-}
-      TASK_SERVICE_CONTEXT_TOKEN: ${TASK_SERVICE_CONTEXT_TOKEN:-}
       CONVERTER_DATA_DIR: /app/data
-      CONVERTER_URL_IMPORT_ALLOWED_HOSTS: ${CONVERTER_URL_IMPORT_ALLOWED_HOSTS:-}
-      CONVERTER_URL_IMPORT_TIMEOUT_SECONDS: ${CONVERTER_URL_IMPORT_TIMEOUT_SECONDS:-120}
-      CONVERTER_CORS_ORIGINS: ${CONVERTER_CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
-      CONVERTER_MCP_TOKEN: ${CONVERTER_MCP_TOKEN:-}
-      CONVERTER_PUBLIC_BASE_URL: ${CONVERTER_PUBLIC_BASE_URL}
-      CONVERTER_MCP_ALLOWED_HOSTS: ${CONVERTER_MCP_ALLOWED_HOSTS}
-      CONVERTER_MCP_ALLOWED_ORIGINS: ${CONVERTER_MCP_ALLOWED_ORIGINS:-http://localhost:*,http://127.0.0.1:*}
-
+      # 清除共享 .env 中可能存在的 macOS 专用动态库查找路径
+      DYLD_FALLBACK_LIBRARY_PATH: ""
+    ports:
+      # 默认映射 0.0.0.0:8040->8000；可在 .env 通过 CONVERTER_BIND_ADDRESS / CONVERTER_PORT 覆盖
+      - "${CONVERTER_BIND_ADDRESS:-0.0.0.0}:${CONVERTER_PORT:-8040}:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     healthcheck:
       test:
         - CMD
         - python
         - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5)"
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5).close()"
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 30s
-
     tmpfs:
       - /app/data:uid=1000,gid=1000,size=3g
       - /tmp:size=1g
-
     mem_limit: 3g
     cpus: 2
     pids_limit: 128
+    stop_grace_period: 30s
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"

@@ -1,8 +1,0 @@
-# Optional overlay; the deployment operator supplies the official Linux RAR bundle.
-# docker compose --env-file .env -f compose.yaml -f compose.rar.example.yaml up -d --build
-services:
-  converter:
-    environment:
-      CONVERTER_RAR: /opt/rar/rar
-    volumes:
-      - "${CONVERTER_RAR_BUNDLE:?Set CONVERTER_RAR_BUNDLE to an authorized Linux RAR bundle directory}:/opt/rar:ro"
